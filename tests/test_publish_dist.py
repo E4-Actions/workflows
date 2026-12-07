@@ -611,6 +611,23 @@ def test_staging_failure_keeps_release_draft(tmp_path, gh_branch, capsys):
     assert gh_branch.draft is True and gh_branch.find("release", "edit") == []
 
 
+def test_staging_ref_probe_failure_other_than_404_does_not_create(tmp_path, gh_branch, capsys):
+    git = gh_branch.git
+    real = git.handle
+
+    def handle(method, path, body):
+        if method == "GET" and path.endswith("/git/ref/heads/staging"):
+            return 1, {}, "gh: Server Error (HTTP 500)"
+        return real(method, path, body)
+
+    git.handle = handle
+    code, out = run_branch(tmp_path, capsys, "install.sh", "dist-README.md=README.md")
+    assert code == 1 and "500" in out["error"]
+    assert not [c for c in gh_branch.find("api") if c[1:4] == ["-X", "POST", "repos/o/app-dist/git/refs"]]
+    assert "staging" not in git.refs
+    assert gh_branch.draft is True and gh_branch.find("release", "edit") == []
+
+
 # --- mark-latest --promote ---
 
 

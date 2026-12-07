@@ -85,7 +85,7 @@ jobs:
           set -eu
           printf '%s' "$DIST_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "dist_repo 형식 오류: $DIST_REPO" >&2; exit 1; }
           printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag 는 vX.Y.Z: $TAG" >&2; exit 1; }
-          printf '%s' "$STAGING_SHA" | grep -Eq '^([0-9a-f]{40})?$' || { echo "staging_sha 는 40자 sha 또는 빈 값: $STAGING_SHA" >&2; exit 1; }
+          if [ -n "$STAGING_SHA" ] && ! printf '%s' "$STAGING_SHA" | grep -Eq '^[0-9a-f]{40}$'; then echo "staging_sha 는 40자 sha 또는 빈 값: $STAGING_SHA" >&2; exit 1; fi
 
       # GH_TOKEN·GITHUB_TOKEN 을 환경에 넣지 않는다
       # DIST_STAGING_URL: 사용자 주소(raw/main)와 같은 raw 경로를 커밋 sha 로 고정(raw 5분 캐시와 무관). staging 을 안 썼으면 빈 값

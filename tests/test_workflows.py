@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -133,6 +135,65 @@ def _run_block(step: str) -> str:
 
 
 BASH = shutil.which("bash")
+SHA = "a" * 40
+FAKE_PY = """import json, os, subprocess, sys
+if sys.argv[1:2] == ["-c"]:
+    sys.exit(subprocess.run([REAL, *sys.argv[1:]], check=False).returncode)
+with open(os.environ["ARGV_LOG"], "w", encoding="utf-8") as f:
+    json.dump(sys.argv[1:], f)
+print(json.dumps({"ok": os.environ["FAKE_RC"] == "0", "staging_sha": os.environ["FAKE_SHA"]}))
+sys.exit(int(os.environ["FAKE_RC"]))
+"""
+
+
+def _run_publish_step(tmp_path, branch_files, fake_sha, fake_rc=0):
+    """dist-publish 복사 단계 셸을 가짜 python3(PATH 앞)로 실행."""
+    step = next(s for s in steps(jobs()["dist-publish"]) if "publish_dist.py publish" in s)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "python3"
+    fake.write_text(f"#!{sys.executable}\nREAL = {sys.executable!r}\n" + FAKE_PY, encoding="utf-8")
+    fake.chmod(0o755)
+    out, log = tmp_path / "out", tmp_path / "argv.json"
+    out.write_text("", encoding="utf-8")
+    env = {
+        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}", "GITHUB_OUTPUT": str(out),
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_REPOSITORY": "o/app", "DIST_REPO": "o/app-dist",
+        "DIST_EXPECT": "app-*.whl", "DIST_SMOKE": "curl x", "TAG": "v1.0.0",
+        "DIST_BRANCH_FILES": branch_files, "FAKE_SHA": fake_sha, "FAKE_RC": str(fake_rc), "ARGV_LOG": str(log),
+    }
+    result = subprocess.run(
+        [BASH, "-c", _run_block(step)], cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    argv = json.loads(log.read_text(encoding="utf-8")) if log.exists() else None
+    return result, out.read_text(encoding="utf-8"), argv
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 실행 필요(복사 단계는 Linux 러너 bash)")
+def test_publish_step_outputs_staging_sha_and_splits_branch_files(tmp_path):
+    result, out, argv = _run_publish_step(tmp_path, "install.sh  dist-README.md=README.md\n*", SHA)
+    assert result.returncode == 0, result.stderr
+    assert out == f"staging_sha={SHA}\n"
+    flags = [argv[i + 1] for i, a in enumerate(argv) if a == "--branch-files"]
+    assert flags == ["install.sh", "dist-README.md=README.md", "*"]  # set -f: * 를 파일 이름으로 풀지 않음
+    assert argv[argv.index("--latest") + 1] == "false"
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 실행 필요(복사 단계는 Linux 러너 bash)")
+def test_publish_step_empty_staging_sha_gives_empty_output(tmp_path):
+    result, out, argv = _run_publish_step(tmp_path, "", "")
+    assert result.returncode == 0, result.stderr
+    assert out == "staging_sha=\n"
+    assert "--branch-files" not in argv
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 실행 필요(복사 단계는 Linux 러너 bash)")
+def test_publish_step_fails_when_script_fails(tmp_path):
+    result, out, _ = _run_publish_step(tmp_path, "install.sh", "", fake_rc=1)
+    assert result.returncode == 1
+    assert '"ok": false' in result.stdout  # 실패 JSON 도 로그에 남김
+    assert out == ""
 
 
 @pytest.mark.skipif(BASH is None, reason="bash 없음(check-inputs 단계는 bash 스크립트)")
@@ -160,3 +221,16 @@ def test_check_inputs_requires_smoke_with_branch_files(tmp_path, branch_files, s
     assert (result.returncode == 0) is ok, result.stderr
     if not ok:
         assert "dist_smoke" in result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 없음(입력 검증 단계는 bash 스크립트)")
+@pytest.mark.parametrize(("sha", "ok"), [("", True), (SHA, True), ("abc", False), ("A" * 40, False)])
+def test_dist_smoke_input_check_accepts_empty_or_full_sha(tmp_path, sha, ok):
+    text = (WF.parent / "dist-smoke.yml").read_text(encoding="utf-8")
+    step = next(s for s in re.split(r"^      - ", code(text), flags=re.M)[1:] if "name: 입력 검증" in s)
+    env = {"PATH": os.environ.get("PATH", ""), "DIST_REPO": "o/app-dist", "TAG": "v1.0.0", "STAGING_SHA": sha}
+    result = subprocess.run(
+        [BASH, "-c", _run_block(step)], env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    assert (result.returncode == 0) is ok, result.stderr

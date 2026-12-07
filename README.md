@@ -176,6 +176,7 @@ main 은 smoke 를 통과한 커밋으로만 옮긴다.
    (`raw/<브랜치>` 는 5분 캐시라 직전 바이트를 줄 수 있음).
 6. `dist-latest` 는 latest 표시 뒤 `PATCH refs/heads/main`(`force=false`)로 main 을 `staging_sha` 로 fast-forward 한다. 그사이 main 이 다른 커밋으로
    옮겨졌으면 GitHub 이 거부해 잡이 실패한다. 더 높은 판이 이미 있으면(latest 표시를 건너뛰면) main 도 옮기지 않는다.
+   fast-forward 거부로 실패하면 `dist-latest` 재실행으로는 풀리지 않는다. `dist-publish` 부터 다시 돌려 staging 을 새 main 기준으로 다시 만든다.
 7. App 은 Contents 쓰기만 있으면 된다(`.github/` 아래는 쓰지 않으므로 Workflows 권한 불필요). main·staging 을 막는 룰셋이 있으면 App 을 우회 대상에 넣는다.
 
 `dist-smoke.yml` 은 같은 단계를 단독 `workflow_dispatch`(입력 `dist_repo`·`tag`·`command`, 선택 `staging_sha`)로 돌려, 공개된 배포 Release 로 시험 배선을 미리 확인하는 용도다.
@@ -196,7 +197,8 @@ python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호�
    ```
 3. `dist_smoke` 를 쓰는 경우 로컬로 복사했다면 `publish_dist.py mark-latest --dist owner/X-dist --tag vX.Y.Z` 로 latest 를 올린다.
    `dist_branch_files` 를 쓰면 복사에 같은 `--branch-files` 를 주고, 나온 `staging_sha` 로 시험한 뒤 `mark-latest … --promote <staging_sha>` 로 main 을 옮긴다.
-   `dist-latest` 잡만 실패했으면 그 잡을 재실행해도 된다(latest 표시는 멱등이고 `staging_sha` 는 `dist-publish` 잡 출력으로 남아 있음).
+   `dist-latest` 잡이 일시적 오류(네트워크·토큰 발급)로 실패했으면 그 잡만 재실행해도 된다(latest 표시는 멱등이고 `staging_sha` 는 `dist-publish` 잡 출력으로 남아 있음).
+   fast-forward 거부(그사이 main 이동)로 실패했으면 `dist-publish` 부터 재실행한다(staging 을 새 main 기준으로 다시 만듦).
 4. 호출 워크플로의 이미지 잡을 재실행한다.
 
 ### scripts/publish_dist.py

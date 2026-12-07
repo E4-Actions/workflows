@@ -609,7 +609,7 @@ jobs:
           printf '%s\n' "$out"
           [ "$rc" -eq 0 ] || exit "$rc"
           sha=$(printf '%s' "$out" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("staging_sha", ""))')
-          printf '%s' "$sha" | grep -Eq '^([0-9a-f]{40})?$' || { echo "staging_sha 형식 오류: $sha" >&2; exit 1; }
+          if [ -n "$sha" ] && ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then echo "staging_sha 형식 오류: $sha" >&2; exit 1; fi
           echo "staging_sha=$sha" >> "$GITHUB_OUTPUT"
 
   # 공개 배포 Release 를 로그인 없이 받아 보는 시험(토큰 없음). 실패하면 latest 를 올리지 않는다.
