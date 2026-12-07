@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import subprocess
 import sys
@@ -17,6 +19,102 @@ EXAMPLE = Path(__file__).parent / "data" / "SHA256SUMS.example"
 WHEEL_L = "app-1.0.0-cp315-cp315-manylinux_2_28_x86_64.whl"
 WHEEL_W = "app-1.0.0-cp315-cp315-win_amd64.whl"
 PATTERNS = ["app-*-manylinux*.whl", "app-*-win_amd64.whl"]
+MAIN_SHA = "a" * 40
+MAIN_TREE = "b" * 40
+BOM_PS1 = b"\xef\xbb\xbf# \xed\x95\x9c\xea\xb8\x80\r\nWrite-Host ok\r\n"
+
+
+def _sha(kind: str, data: str) -> str:
+    return hashlib.sha1(f"{kind}:{data}".encode()).hexdigest()
+
+
+class FakeGit:
+    """배포 저장소 git data API(ref·commit·tree·blob)를 흉내 낸다. main 은 README.md 하나."""
+
+    def __init__(self):
+        self.blobs: dict[str, bytes] = {}
+        self.trees: dict[str, dict[str, str]] = {MAIN_TREE: {"README.md": "c" * 40}}
+        self.commits: dict[str, dict] = {MAIN_SHA: {"tree": MAIN_TREE, "parents": []}}
+        self.refs: dict[str, str] = {"main": MAIN_SHA}
+        self.commit_posts = 0
+
+    def ancestors(self, sha: str) -> set[str]:
+        seen, todo = set(), [sha]
+        while todo:
+            cur = todo.pop()
+            if cur not in seen:
+                seen.add(cur)
+                todo += self.commits.get(cur, {}).get("parents", [])
+        return seen
+
+    def handle(
+        self, method: str, path: str, body: dict | None
+    ) -> tuple[int, dict, str]:
+        tail = path.split("/git/", 1)[1]
+        if method == "GET" and tail.startswith("ref/heads/"):
+            name = tail.removeprefix("ref/heads/")
+            if name not in self.refs:
+                return 1, {}, "gh: Not Found (HTTP 404)"
+            return (
+                0,
+                {
+                    "ref": f"refs/heads/{name}",
+                    "object": {"sha": self.refs[name], "type": "commit"},
+                },
+                "",
+            )
+        if method == "GET" and tail.startswith("commits/"):
+            sha = tail.removeprefix("commits/")
+            return (
+                0,
+                {"sha": sha, "tree": {"sha": self.commits[sha]["tree"]}, "parents": []},
+                "",
+            )
+        if method == "POST" and tail == "blobs":
+            assert body["encoding"] == "base64"
+            data = base64.b64decode(body["content"])
+            sha = _sha("blob", data.hex())
+            self.blobs[sha] = data
+            return 0, {"sha": sha}, ""
+        if method == "POST" and tail == "trees":
+            entries = dict(self.trees[body["base_tree"]])
+            entries.update({item["path"]: item["sha"] for item in body["tree"]})
+            sha = (
+                MAIN_TREE
+                if entries == self.trees[MAIN_TREE]
+                else _sha("tree", json.dumps(sorted(entries.items())))
+            )
+            self.trees[sha] = entries
+            return 0, {"sha": sha}, ""
+        if method == "POST" and tail == "commits":
+            self.commit_posts += 1
+            sha = _sha("commit", json.dumps(body, sort_keys=True))
+            self.commits[sha] = {
+                "tree": body["tree"],
+                "parents": body["parents"],
+                "message": body["message"],
+            }
+            return 0, {"sha": sha}, ""
+        if method == "PATCH" and tail.startswith("refs/heads/"):
+            name = tail.removeprefix("refs/heads/")
+            if name not in self.refs:
+                return 1, {}, "gh: Reference does not exist (HTTP 422)"
+            if not body["force"] and self.refs[name] not in self.ancestors(body["sha"]):
+                return 1, {}, "gh: Update is not a fast forward (HTTP 422)"
+            self.refs[name] = body["sha"]
+            return 0, {"object": {"sha": body["sha"]}}, ""
+        if method == "POST" and tail == "refs":
+            self.refs[body["ref"].removeprefix("refs/heads/")] = body["sha"]
+            return 0, {"object": {"sha": body["sha"]}}, ""
+        raise AssertionError(f"모르는 git API: {method} {path}")
+
+    def files_at(self, ref: str) -> dict[str, bytes]:
+        tree = self.trees[self.commits[self.refs[ref]]["tree"]]
+        return {
+            path: self.blobs[sha] for path, sha in tree.items() if sha in self.blobs
+        }
+
+
 
 
 class FakeGh:
@@ -33,6 +131,8 @@ class FakeGh:
         self.view_stderr = "release not found"
         self.size_delta = 0
         self.draft = True
+        self.source_bytes: dict[str, bytes] = {}
+        self.git = FakeGit()
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
@@ -42,7 +142,7 @@ class FakeGh:
         if args[:2] == ["release", "download"]:
             dest = Path(args[args.index("-D") + 1])
             for name in self.source_assets:
-                (dest / name).write_bytes(name.encode())
+                (dest / name).write_bytes(self.source_bytes.get(name, name.encode()))
         elif args[:2] == ["release", "view"] and "--json" not in args:
             rc = 0 if self.exists else 1
             if rc:
@@ -57,6 +157,12 @@ class FakeGh:
         elif args[:2] == ["release", "edit"]:
             if "--draft=false" in args:
                 self.draft = False
+        elif args[0] == "api" and "-X" in args:
+            body = None
+            if "--input" in args:
+                body = json.loads(Path(args[args.index("--input") + 1]).read_text(encoding="utf-8"))
+            rc, data, err = self.git.handle(args[args.index("-X") + 1], args[3], body)
+            return subprocess.CompletedProcess(cmd, rc, stdout=json.dumps(data) if rc == 0 else "", stderr=err)
         elif args[0] == "api":
             out = "\n".join(self.dist_tags)
         return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
@@ -323,3 +429,250 @@ def test_size_mismatch_fails(tmp_path, gh, capsys):
     code, out = run_publish(tmp_path, capsys)
     assert code == 1 and "크기" in out["error"]
     assert gh.find("release", "edit") == []
+
+
+# --- 브랜치 첨부(staging) ---
+
+BRANCH_EXPECT = (*PATTERNS, "install.sh", "install.ps1")
+
+
+def run_branch(tmp_path, capsys, *branch, tag="v1.0.0", latest=("--latest", "false")):
+    extra = [*latest]
+    for p in BRANCH_EXPECT:
+        extra += ["--expect", p]
+    for b in branch:
+        extra += ["--branch-files", b]
+    return run_publish(tmp_path, capsys, *extra, tag=tag)
+
+
+@pytest.fixture
+def gh_branch(gh):
+    gh.source_assets += ["install.sh", "install.ps1", "dist-README.md"]
+    gh.source_bytes = {
+        "install.ps1": BOM_PS1,
+        "install.sh": b"#!/bin/bash\necho ok\n",
+        "dist-README.md": b"# app\n",
+    }
+    return gh
+
+
+def test_branch_files_written_as_one_commit_on_staging(tmp_path, gh_branch, capsys):
+    code, out = run_branch(
+        tmp_path, capsys, "install.sh", "install.ps1", "dist-README.md=README.md"
+    )
+    assert code == 0, out
+    git = gh_branch.git
+    assert git.commit_posts == 1
+    assert out["staging_sha"] == git.refs["staging"]
+    assert git.commits[out["staging_sha"]]["parents"] == [MAIN_SHA]
+    assert git.refs["main"] == MAIN_SHA  # main 은 promote 전까지 그대로
+    assert git.files_at("staging") == {
+        "install.sh": b"#!/bin/bash\necho ok\n",
+        "install.ps1": BOM_PS1,
+        "README.md": b"# app\n",
+    }
+    assert gh_branch.draft is False
+
+
+def test_branch_file_bytes_with_bom_are_preserved(tmp_path, gh_branch, capsys):
+    code, _ = run_branch(tmp_path, capsys, "install.ps1", "dist-README.md=README.md")
+    assert code == 0
+    assert gh_branch.git.files_at("staging")["install.ps1"] == BOM_PS1
+
+
+def test_existing_staging_is_force_updated(tmp_path, gh_branch, capsys):
+    gh_branch.git.refs["staging"] = "d" * 40  # 지난 실행의 staging(main 과 무관한 커밋)
+    code, out = run_branch(tmp_path, capsys, "install.sh", "dist-README.md=README.md")
+    assert code == 0
+    assert gh_branch.git.refs["staging"] == out["staging_sha"] != "d" * 40
+
+
+def test_same_tree_as_main_skips_commit_and_uses_main_sha(tmp_path, gh_branch, capsys):
+    gh_branch.source_bytes["dist-README.md"] = b"same"
+    git = gh_branch.git
+    git.blobs["c" * 40] = b"same"  # main 의 README.md 와 같은 바이트 → 같은 blob
+    git.handle_orig = git.handle
+
+    def handle(method, path, body):
+        if (
+            method == "POST"
+            and path.endswith("/git/blobs")
+            and base64.b64decode(body["content"]) == b"same"
+        ):
+            return 0, {"sha": "c" * 40}, ""
+        return git.handle_orig(method, path, body)
+
+    git.handle = handle
+    code, out = run_branch(tmp_path, capsys, "dist-README.md=README.md")
+    assert code == 0
+    assert git.commit_posts == 0
+    assert out["staging_sha"] == MAIN_SHA
+
+
+def test_branch_only_attachment_not_uploaded_nor_in_sums(tmp_path, gh_branch, capsys):
+    code, out = run_branch(tmp_path, capsys, "dist-README.md=README.md")
+    assert code == 0, out
+    uploaded = {Path(a).name for u in gh_branch.find("release", "upload") for a in u}
+    assert "dist-README.md" not in uploaded
+    assert {"install.sh", "install.ps1", "SHA256SUMS"} <= uploaded
+    sums = publish_dist.parse_sums(
+        (tmp_path / "work/assets/SHA256SUMS").read_text(encoding="utf-8")
+    )
+    assert set(sums) == {WHEEL_L, WHEEL_W, "install.sh", "install.ps1"}
+    assert out["assets"] == 5
+
+
+def test_extra_attachment_without_branch_flag_still_fails(tmp_path, gh_branch, capsys):
+    code, out = run_branch(
+        tmp_path, capsys
+    )  # dist-README.md 가 expect 에도 브랜치에도 없음
+    assert code == 1 and "dist-README.md" in out["error"]
+    assert gh_branch.find("release", "upload") == []
+
+
+def test_missing_branch_attachment_fails_before_upload(tmp_path, gh_branch, capsys):
+    code, out = run_branch(
+        tmp_path, capsys, "dist-README.md=README.md", "config.example.yaml"
+    )
+    assert code == 1 and "config.example.yaml" in out["error"]
+    assert (
+        gh_branch.find("release", "create") == []
+        and gh_branch.find("release", "upload") == []
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "install.sh=/install.sh",
+        "install.sh=../install.sh",
+        "install.sh=a/../b",
+        "install.sh=a//b",
+        "install.sh=.github/workflows/x.yml",
+        "install.sh=.GitHub/x",
+        "install.sh=",
+        "install.sh=dir/",
+        "=README.md",
+        "a/b=README.md",
+        "SHA256SUMS",
+        "install.sh=a\\b",
+    ],
+)
+def test_bad_branch_path_is_usage_error(tmp_path, gh_branch, capsys, value):
+    with pytest.raises(SystemExit) as exc:
+        run_branch(tmp_path, capsys, value)
+    assert exc.value.code == 2
+    assert gh_branch.calls == []
+
+
+def test_duplicate_branch_path_is_usage_error(tmp_path, gh_branch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        run_branch(tmp_path, capsys, "install.sh=README.md", "dist-README.md=README.md")
+    assert exc.value.code == 2
+    assert gh_branch.calls == []
+
+
+def test_branch_path_subfolder_allowed(tmp_path, gh_branch, capsys):
+    code, _ = run_branch(tmp_path, capsys, "dist-README.md=docs/README.md")
+    assert code == 0
+    assert "docs/README.md" in gh_branch.git.files_at("staging")
+
+
+@pytest.mark.parametrize("latest", [("--latest", "false"), ()])
+def test_old_release_recopy_leaves_staging_untouched(
+    tmp_path, gh_branch, capsys, latest
+):
+    gh_branch.dist_tags = ["v1.1.0", "v1.0.0"]
+    gh_branch.git.refs["staging"] = "d" * 40
+    code, out = run_branch(
+        tmp_path, capsys, "install.sh", "dist-README.md=README.md", latest=latest
+    )
+    assert code == 0
+    assert out["staging_sha"] == "" and out["latest"] is False
+    assert gh_branch.git.refs == {"main": MAIN_SHA, "staging": "d" * 40}
+    assert [c for c in gh_branch.find("api") if "-X" in c] == []
+
+
+def test_no_branch_files_gives_empty_staging_sha(tmp_path, gh, capsys):
+    code, out = run_publish(tmp_path, capsys, "--latest", "false")
+    assert code == 0 and out["staging_sha"] == ""
+    assert gh.find("api") == []
+
+
+def test_staging_failure_keeps_release_draft(tmp_path, gh_branch, capsys):
+    git = gh_branch.git
+
+    def boom(method, path, body):
+        return 1, {}, "gh: Resource not accessible by integration (HTTP 403)"
+
+    git.handle = boom
+    code, out = run_branch(tmp_path, capsys, "install.sh", "dist-README.md=README.md")
+    assert code == 1 and "403" in out["error"]
+    assert gh_branch.draft is True and gh_branch.find("release", "edit") == []
+
+
+# --- mark-latest --promote ---
+
+
+def _staging_child(git) -> str:
+    sha = "e" * 40
+    git.commits[sha] = {"tree": MAIN_TREE, "parents": [MAIN_SHA]}
+    git.refs["staging"] = sha
+    return sha
+
+
+def test_promote_fast_forwards_main(gh, capsys):
+    gh.dist_tags = ["v1.0.0"]
+    sha = _staging_child(gh.git)
+    code = publish_dist.main(
+        ["mark-latest", "--dist", "o/app-dist", "--tag", "v1.0.0", "--promote", sha]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["promoted"] == sha
+    assert gh.git.refs["main"] == sha
+    calls = [c[:2] if c[0] == "release" else c[:3] for c in gh.find()]
+    assert calls.index(["release", "edit"]) < calls.index(
+        ["api", "-X", "PATCH"]
+    )  # latest 표시 뒤 승격
+
+
+def test_promote_not_fast_forward_fails(gh, capsys):
+    gh.dist_tags = ["v1.0.0"]
+    other = "f" * 40
+    gh.git.commits[other] = {"tree": MAIN_TREE, "parents": []}  # main 의 자손이 아님
+    code = publish_dist.main(
+        ["mark-latest", "--dist", "o/app-dist", "--tag", "v1.0.0", "--promote", other]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1 and "fast forward" in out["error"]
+    assert gh.git.refs["main"] == MAIN_SHA
+
+
+def test_promote_empty_does_not_touch_main(gh, capsys):
+    gh.dist_tags = ["v1.0.0"]
+    code = publish_dist.main(
+        ["mark-latest", "--dist", "o/app-dist", "--tag", "v1.0.0", "--promote", ""]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["promoted"] == ""
+    assert [c for c in gh.find("api") if "-X" in c] == []
+
+
+def test_promote_skipped_when_higher_release_exists(gh, capsys):
+    gh.dist_tags = ["v1.0.0", "v1.1.0"]
+    sha = _staging_child(gh.git)
+    code = publish_dist.main(
+        ["mark-latest", "--dist", "o/app-dist", "--tag", "v1.0.0", "--promote", sha]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert code == 0 and out["action"] == "skipped" and out["promoted"] == ""
+    assert gh.git.refs["main"] == MAIN_SHA
+
+
+@pytest.mark.parametrize("bad", ["abc", "A" * 40, "a" * 39])
+def test_promote_bad_sha_is_usage_error(gh, bad):
+    with pytest.raises(SystemExit) as exc:
+        publish_dist.main(
+            ["mark-latest", "--dist", "o/app-dist", "--tag", "v1.0.0", "--promote", bad]
+        )
+    assert exc.value.code == 2

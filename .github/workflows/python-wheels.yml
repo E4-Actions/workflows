@@ -2,6 +2,7 @@
 # 판은 `ref`·`version` 입력으로만 정하고 github.ref 로 추정하지 않는다(호출 쪽이 version 잡 출력을 넘김).
 # 호출 쪽 저장소에 `scripts/` 같은 빌드 스크립트가 있어야 하며, 호출 쪽 `permissions` 가 이 워크플로의 상한이다.
 # dist_repo 를 주면 정식판 Release 를 공개 배포 저장소로 복사한다(빈 값이면 dist-* 잡 없음, 개발판은 복사 안 함).
+# dist_branch_files 를 주면 그 첨부를 배포 저장소 staging 에 쓰고 smoke 성공 뒤 main 으로 승격한다.
 # 배포 App 키·토큰은 호출자 훅이 도는 잡(test·release)에 두지 않고 별도 잡(check-inputs·dist-publish·dist-latest)에서만 쓴다.
 name: python-wheels
 
@@ -117,7 +118,11 @@ on:
         type: string
         default: ''
       dist_smoke:
-        description: "복사 뒤 로그인 없이 받아 보는 시험 명령(bash, Linux·Windows). 환경 변수 DIST_TAG_URL. 있으면 성공 뒤에야 latest 표시"
+        description: "복사 뒤 로그인 없이 받아 보는 시험 명령(bash, Linux·Windows). 환경 변수 DIST_TAG_URL·DIST_STAGING_URL(dist_branch_files 가 있고 staging 을 썼을 때만). 있으면 성공 뒤에야 latest 표시"
+        type: string
+        default: ''
+      dist_branch_files:
+        description: "배포 저장소 main 에 둘 소스 Release 첨부(공백·줄바꿈 구분, 각 `<첨부>[=<브랜치 경로>]`). staging 에 한 커밋으로 쓰고 dist_smoke 성공 뒤 main 을 fast-forward. dist_expect 밖 첨부는 브랜치 전용. 있으면 dist_smoke 필수. 빈 값이면 브랜치를 건드리지 않음"
         type: string
         default: ''
       workflows_ref:
@@ -190,6 +195,8 @@ jobs:
         env:
           DIST_REPO: ${{ inputs.dist_repo }}
           DIST_EXPECT: ${{ inputs.dist_expect }}
+          DIST_SMOKE: ${{ inputs.dist_smoke }}
+          DIST_BRANCH_FILES: ${{ inputs.dist_branch_files }}
           APP_ID: ${{ secrets.dist_app_id }}
           APP_KEY: ${{ secrets.dist_app_private_key }}
         run: |
@@ -199,6 +206,10 @@ jobs:
           [ -n "$APP_ID" ] || fail "dist_repo 가 있으면 secret dist_app_id 가 필요함"
           [ -n "$APP_KEY" ] || fail "dist_repo 가 있으면 secret dist_app_private_key 가 필요함"
           [ -n "$(printf '%s' "$DIST_EXPECT" | tr -d '[:space:]')" ] || fail "dist_repo 가 있으면 dist_expect 가 필요함"
+          # main 승격은 smoke 성공 뒤 dist-latest 잡이 하므로 smoke 가 없으면 staging 만 남고 main 이 안 바뀜
+          if [ -n "$(printf '%s' "$DIST_BRANCH_FILES" | tr -d '[:space:]')" ] && [ -z "$(printf '%s' "$DIST_SMOKE" | tr -d '[:space:]')" ]; then
+            fail "dist_branch_files 가 있으면 dist_smoke 가 필요함"
+          fi
           { echo "owner=${DIST_REPO%%/*}"; echo "name=${DIST_REPO#*/}"; } >> "$GITHUB_OUTPUT"
 
       # 이 잡(check-inputs)에는 호출자 훅이 없다
@@ -542,6 +553,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    # dist_branch_files 가 없으면 빈 값(smoke 의 DIST_STAGING_URL·dist-latest 승격 모두 생략)
+    outputs:
+      staging_sha: ${{ inputs.dist_branch_files != '' && steps.publish.outputs.staging_sha || '' }}
     env:
       DIST_REPO: ${{ inputs.dist_repo }}
     steps:
@@ -570,21 +584,33 @@ jobs:
 
       # 소스 Release 읽기는 GH_TOKEN(github.token, contents: read), 배포 저장소 쓰기는 DIST_GH_TOKEN(설치 토큰)
       # dist_smoke 가 있으면 latest 표시를 미루고(--latest false) smoke 성공 뒤 dist-latest 잡이 표시
+      # dist_branch_files 는 staging 브랜치에 한 커밋으로 쓰고 그 sha 를 출력(옛 판 재복사면 빈 값)
       - name: 배포 저장소로 복사
+        id: publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           DIST_GH_TOKEN: ${{ steps.dist-token.outputs.token }}
           DIST_EXPECT: ${{ inputs.dist_expect }}
           DIST_SMOKE: ${{ inputs.dist_smoke }}
+          DIST_BRANCH_FILES: ${{ inputs.dist_branch_files }}
           TAG: ${{ inputs.release_tag }}
         run: |
-          set -eu
+          set -euf
           printf '%s\n' "$DIST_EXPECT" > "$RUNNER_TEMP/dist-expect.txt"
           latest=auto
           if [ -n "$DIST_SMOKE" ]; then latest=false; fi
-          python3 .workflows/scripts/publish_dist.py publish --source "$GITHUB_REPOSITORY" --dist "$DIST_REPO" \
-            --tag "$TAG" --expect "$RUNNER_TEMP/dist-expect.txt" --latest "$latest" --work "$RUNNER_TEMP/dist-work"
+          branch_args=()
+          for item in $DIST_BRANCH_FILES; do branch_args+=(--branch-files "$item"); done
+          rc=0
+          out=$(python3 .workflows/scripts/publish_dist.py publish --source "$GITHUB_REPOSITORY" --dist "$DIST_REPO" \
+            --tag "$TAG" --expect "$RUNNER_TEMP/dist-expect.txt" --latest "$latest" --work "$RUNNER_TEMP/dist-work" \
+            "${branch_args[@]}") || rc=$?
+          printf '%s\n' "$out"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          sha=$(printf '%s' "$out" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("staging_sha", ""))')
+          printf '%s' "$sha" | grep -Eq '^([0-9a-f]{40})?$' || { echo "staging_sha 형식 오류: $sha" >&2; exit 1; }
+          echo "staging_sha=$sha" >> "$GITHUB_OUTPUT"
 
   # 공개 배포 Release 를 로그인 없이 받아 보는 시험(토큰 없음). 실패하면 latest 를 올리지 않는다.
   # 단계는 dist-smoke.yml(단독 workflow_dispatch 시험용)과 같게 유지한다. 중첩 호출은 `@v1` 고정이라 인라인으로 둔다.
@@ -605,10 +631,12 @@ jobs:
             runner: ${{ inputs.runner_windows }}
     steps:
       # GH_TOKEN·GITHUB_TOKEN 을 환경에 넣지 않는다
+      # DIST_STAGING_URL: 사용자 주소(raw/main)와 같은 raw 경로를 커밋 sha 로 고정(raw 5분 캐시와 무관). staging 을 안 썼으면 빈 값
       - name: 시험 명령
         shell: bash
         env:
           DIST_TAG_URL: https://github.com/${{ inputs.dist_repo }}/releases/download/${{ inputs.release_tag }}
+          DIST_STAGING_URL: ${{ needs.dist-publish.outputs.staging_sha != '' && format('https://github.com/{0}/raw/{1}', inputs.dist_repo, needs.dist-publish.outputs.staging_sha) || '' }}
           HOOK: ${{ inputs.dist_smoke }}
         run: bash -c "$HOOK"
 
@@ -645,9 +673,11 @@ jobs:
           permission-contents: write
 
       # 가장 높은 정식판일 때만 latest 로 표시(아니면 아무것도 안 하고 성공). 설치 토큰은 이 단계 env 에만
+      # staging_sha 가 있으면 표시 뒤 main 을 그 커밋으로 fast-forward(smoke 를 통과한 바이트만 main 에)
       - name: latest 표시
         shell: bash
         env:
           DIST_GH_TOKEN: ${{ steps.dist-token.outputs.token }}
           TAG: ${{ inputs.release_tag }}
-        run: python3 .workflows/scripts/publish_dist.py mark-latest --dist "$DIST_REPO" --tag "$TAG"
+          STAGING_SHA: ${{ needs.dist-publish.outputs.staging_sha }}
+        run: python3 .workflows/scripts/publish_dist.py mark-latest --dist "$DIST_REPO" --tag "$TAG" --promote "$STAGING_SHA"

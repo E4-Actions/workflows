@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 WF = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "python-wheels.yml"
 TEXT = WF.read_text(encoding="utf-8")
@@ -96,5 +101,62 @@ def _smoke_step(text: str) -> str:
 def test_inline_smoke_step_matches_dist_smoke_workflow():
     inline = _smoke_step(jobs()["dist-smoke"])
     other = (WF.parent / "dist-smoke.yml").read_text(encoding="utf-8")
-    inline = inline.replace("inputs.release_tag", "inputs.tag").replace("inputs.dist_smoke", "inputs.command")
+    inline = (
+        inline.replace("inputs.release_tag", "inputs.tag")
+        .replace("inputs.dist_smoke", "inputs.command")
+        .replace("needs.dist-publish.outputs.staging_sha", "inputs.staging_sha")
+    )
     assert inline == _smoke_step(other)
+
+
+# --- dist_branch_files: staging → main 승격 배선 ---
+
+def test_staging_sha_flows_from_publish_to_smoke_and_latest():
+    j = jobs()
+    publish = code(j["dist-publish"])
+    assert "staging_sha: ${{ inputs.dist_branch_files != '' && steps.publish.outputs.staging_sha || '' }}" in publish
+    step = next(s for s in steps(j["dist-publish"]) if "publish_dist.py publish" in s)
+    assert "id: publish" in step and "--branch-files" in step and 'staging_sha=$sha" >> "$GITHUB_OUTPUT"' in step
+    smoke = code(j["dist-smoke"])
+    assert "format('https://github.com/{0}/raw/{1}', inputs.dist_repo, needs.dist-publish.outputs.staging_sha)" in smoke
+    latest = next(s for s in steps(j["dist-latest"]) if "mark-latest" in s)
+    assert "STAGING_SHA: ${{ needs.dist-publish.outputs.staging_sha }}" in latest
+    assert '--promote "$STAGING_SHA"' in latest
+    assert "dist-publish" in re.search(r"needs: (.*)", j["dist-latest"]).group(1)
+
+
+def _run_block(step: str) -> str:
+    """단계의 `run: |` 블록 본문(들여쓰기 제거)."""
+    lines = step.split("run: |\n", 1)[1].splitlines()
+    indent = len(lines[0]) - len(lines[0].lstrip())
+    return "\n".join(line[indent:] for line in lines if line.strip())
+
+
+BASH = shutil.which("bash")
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 없음(check-inputs 단계는 bash 스크립트)")
+@pytest.mark.parametrize(
+    ("branch_files", "smoke", "ok"),
+    [
+        ("", "", True),
+        ("install.sh dist-README.md=README.md", "curl x", True),
+        ("install.sh dist-README.md=README.md", "", False),
+        ("install.sh", "  \n", False),
+        ("  \n", "", True),
+    ],
+)
+def test_check_inputs_requires_smoke_with_branch_files(tmp_path, branch_files, smoke, ok):
+    step = next(s for s in steps(jobs()["check-inputs"]) if "name: 배포 저장소 입력 검증" in s)
+    out = tmp_path / "out"
+    env = {
+        "PATH": os.environ.get("PATH", ""), "GITHUB_OUTPUT": str(out),
+        "DIST_REPO": "o/app-dist", "DIST_EXPECT": "app-*.whl", "APP_ID": "1", "APP_KEY": "k",
+        "DIST_SMOKE": smoke, "DIST_BRANCH_FILES": branch_files,
+    }
+    result = subprocess.run(
+        [BASH, "-c", _run_block(step)], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False
+    )
+    assert (result.returncode == 0) is ok, result.stderr
+    if not ok:
+        assert "dist_smoke" in result.stderr
