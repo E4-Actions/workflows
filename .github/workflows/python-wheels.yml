@@ -1,0 +1,464 @@
+# Cython 확장 모듈 platform wheel(Windows·manylinux)을 빌드·시험하고 GitHub Release 에 첨부하는 재사용 워크플로
+# 판은 `ref`·`version` 입력으로만 정하고 github.ref 로 추정하지 않는다(호출 쪽이 version 잡 출력을 넘김).
+# 호출 쪽 저장소에 `scripts/` 같은 빌드 스크립트가 있어야 하며, 호출 쪽 `permissions` 가 이 워크플로의 상한이다.
+name: python-wheels
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 빌드할 고정 커밋 sha(40자)
+        type: string
+        required: true
+      version:
+        description: 파이썬 판(PEP 440). dev 는 X.Y.Z.devN, release 는 X.Y.Z. 빌드에 SETUPTOOLS_SCM_PRETEND_VERSION 으로 강제
+        type: string
+        required: true
+      channel:
+        description: dev(프리릴리스) 또는 release
+        type: string
+        required: true
+      release_tag:
+        description: Release 태그 이름. dev 는 공통 표기(X.Y.Z.devN-g<sha7>), release 는 vX.Y.Z
+        type: string
+        required: true
+      python_version:
+        description: 빌드·시험 파이썬(setup-python 형식, 예 3.15). wheel 태그 cpXY 검사에도 씀
+        type: string
+        required: true
+      uv_version:
+        description: 고정할 uv 판
+        type: string
+        required: true
+      build_script:
+        description: "wheel 빌드 스크립트. 규약: `uv run --script <스크립트> --out <폴더>` 로 wheel 을 만든다"
+        type: string
+        required: true
+      packages:
+        description: 설치본 전체가 확장 모듈(.so·.pyd)인지 확인할 import 패키지 이름(공백 구분)
+        type: string
+        required: true
+      wheels_per_platform:
+        description: 플랫폼마다 나와야 하는 wheel 수
+        type: number
+        default: 1
+      pytest_marker_linux:
+        description: Linux 시험의 pytest -m 식(빈 값이면 -m 없음)
+        type: string
+        default: ''
+      pytest_marker_windows:
+        description: Windows 시험의 pytest -m 식(빈 값이면 -m 없음)
+        type: string
+        default: ''
+      pytest_extra_files:
+        description: 설치본 시험 때 tests 와 함께 옮길 추가 파일(공백 구분, 저장소 상대 경로)
+        type: string
+        default: ''
+      install_args:
+        description: "wheel 설치 `uv pip install` 에 덧붙일 인자(예: --torch-backend cpu --overrides overrides.txt)"
+        type: string
+        default: ''
+      smoke_command:
+        description: 설치 직후 기동 시험 명령(bash). 환경 변수 VENV_PY·VENV_BIN 제공
+        type: string
+        default: ''
+      pre_build:
+        description: "시험 잡에서 wheel 설치 전에 실행할 명령(bash). 예: 비공개 의존 wheel 을 wheels/ 에 받기. secret private_token 은 GH_TOKEN"
+        type: string
+        default: ''
+      post_install:
+        description: "시험 잡의 마지막에 실행할 명령(bash). 예: 설치 스크립트 2회 시험. VENV_PY·VENV_BIN·ALL_WHEELS_DIR(두 OS wheel 모음)·RELEASE_TAG 제공"
+        type: string
+        default: ''
+      prepare_assets:
+        description: "Release 잡에서 첨부 파일을 만드는 명령(bash). 환경 변수 RELEASE_TAG·WHEELS_DIR·ASSET_DIR(산출 폴더) 제공"
+        type: string
+        default: ''
+      attach_files:
+        description: Release 에 wheel 외에 첨부할 파일(줄바꿈 구분, 저장소 상대 경로. prepare_assets 산출물 포함)
+        type: string
+        default: ''
+      release_notes:
+        description: Release 본문(빈 값이면 기본 문구)
+        type: string
+        default: ''
+      runner_linux:
+        description: Linux 시험·Release 잡 러너 라벨
+        type: string
+        default: ubuntu-latest
+      runner_windows:
+        description: Windows 빌드·시험 잡 러너 라벨
+        type: string
+        default: windows-latest
+      linux_container:
+        description: Linux 빌드 컨테이너 이미지(manylinux)
+        type: string
+        default: quay.io/pypa/manylinux_2_28_x86_64
+      linux_python_dir:
+        description: 컨테이너 안 파이썬 폴더(python_version 과 맞춰야 함)
+        type: string
+        default: /opt/python/cp315-cp315
+      linux_platform_tag:
+        description: auditwheel repair 대상 플랫폼 태그
+        type: string
+        default: manylinux_2_28_x86_64
+      release_python_version:
+        description: Release 잡(첨부 파일 준비)의 파이썬 판
+        type: string
+        default: '3.12'
+      build_timeout_minutes:
+        type: number
+        default: 30
+      test_timeout_minutes:
+        type: number
+        default: 25
+    secrets:
+      private_token:
+        description: 비공개 의존을 받는 읽기 전용 토큰(선택). 훅에서 GH_TOKEN 으로 노출
+        required: false
+
+# 기본은 소스 읽기만. Release 잡만 contents: write
+permissions:
+  contents: read
+
+# 같은 ref·채널의 실행이 겹치지 않게 차례로(진행 중 실행은 취소하지 않음)
+concurrency:
+  group: python-wheels-${{ inputs.channel }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  check-inputs:
+    runs-on: ${{ inputs.runner_linux }}
+    timeout-minutes: 5
+    steps:
+      - name: 입력 검증
+        env:
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          fail() { echo "입력 오류: $1" >&2; exit 1; }
+          printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || fail "ref 는 40자 커밋 sha 여야 함: $REF"
+          case "$CHANNEL" in
+            dev)
+              printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$' || fail "dev 의 version 은 X.Y.Z.devN: $VERSION"
+              printf '%s' "$TAG" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+-g[0-9a-f]+$' || fail "dev 의 release_tag 는 X.Y.Z.devN-g<sha>: $TAG"
+              [ "${TAG%%-g*}" = "$VERSION" ] || fail "release_tag($TAG)와 version($VERSION) 불일치"
+              ;;
+            release)
+              printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "release 의 version 은 X.Y.Z: $VERSION"
+              [ "$TAG" = "v$VERSION" ] || fail "release_tag 는 v$VERSION 이어야 함: $TAG"
+              ;;
+            *) fail "channel 은 dev 또는 release: $CHANNEL" ;;
+          esac
+
+  build:
+    name: build (${{ matrix.os }})
+    needs: check-inputs
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.build_timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: ${{ inputs.runner_windows }}
+            container: ''
+          - os: linux
+            runner: ${{ inputs.runner_linux }}
+            container: ${{ inputs.linux_container }}
+    container: ${{ matrix.container }}
+    env:
+      # 판은 저장소에 적지 않고 CI 가 강제(hatch-vcs·setuptools-scm)
+      SETUPTOOLS_SCM_PRETEND_VERSION: ${{ inputs.version }}
+      UV_VERSION: ${{ inputs.uv_version }}
+      BUILD_SCRIPT: ${{ inputs.build_script }}
+      WHEELS_PER_PLATFORM: ${{ inputs.wheels_per_platform }}
+      PY_VERSION: ${{ inputs.python_version }}
+      LINUX_PY_DIR: ${{ inputs.linux_python_dir }}
+      LINUX_PLAT: ${{ inputs.linux_platform_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # Windows: setup-python + 러너 기본 MSVC(setuptools 가 vswhere 로 찾음)
+      - if: runner.os == 'Windows'
+        id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - if: runner.os == 'Windows'
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ inputs.uv_version }}
+
+      - name: wheel 빌드(Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          UV_PYTHON: ${{ steps.py.outputs.python-path }}
+          UV_PYTHON_DOWNLOADS: never
+        run: uv run --script "$BUILD_SCRIPT" --out dist/wheels
+
+      # Linux: manylinux 컨테이너의 파이썬으로 빌드 → auditwheel repair 로 manylinux 태그
+      - name: wheel 빌드(Linux)
+        if: runner.os == 'Linux'
+        env:
+          UV_PYTHON_DOWNLOADS: never
+          CFLAGS: -g0 -O2
+        run: |
+          set -eu
+          export UV_PYTHON="$LINUX_PY_DIR/bin/python"
+          "$UV_PYTHON" -m pip install --quiet --root-user-action=ignore "uv==$UV_VERSION"
+          "$LINUX_PY_DIR/bin/uv" run --script "$BUILD_SCRIPT" --out dist/plain
+          auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/*.whl
+          ls -l dist/wheels
+
+      # 빌드 스크립트의 검사 외 추가 검사: 심볼·디버그 섹션이 남지 않아야 함
+      - name: 심볼 테이블 검사(Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p check
+          for w in dist/wheels/*.whl; do (cd check && "$LINUX_PY_DIR/bin/python" -m zipfile -e "../$w" .); done
+          find check -name '*.so' > so-list.txt
+          fail=0
+          while IFS= read -r so; do
+            if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
+            out=$(nm "$so" 2>&1 || true)
+            case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
+          done < so-list.txt
+          exit "$fail"
+
+      - name: wheel 수·태그·판 확인
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          wheels=(dist/wheels/*.whl)
+          printf '%s\n' "${wheels[@]}"
+          n=${#wheels[@]}
+          [ "$n" -eq "$WHEELS_PER_PLATFORM" ] || { echo "wheel 수 $n 개(기대 $WHEELS_PER_PLATFORM 개)" >&2; exit 1; }
+          pytag="cp$(printf '%s' "$PY_VERSION" | tr -d .)"
+          for w in "${wheels[@]}"; do
+            base=$(basename "$w")
+            case "$base" in *"-$pytag-$pytag-"*) ;; *) echo "$pytag 태그 아님: $base" >&2; exit 1 ;; esac
+            if [ "$RUNNER_OS" = Linux ]; then
+              case "$base" in *"$LINUX_PLAT"*) ;; *) echo "$LINUX_PLAT 태그 아님: $base" >&2; exit 1 ;; esac
+            fi
+            # 파일 이름의 판(첫 `-` 와 둘째 `-` 사이)이 강제한 판과 같아야 함
+            got=$(printf '%s' "$base" | cut -d- -f2)
+            [ "$got" = "$VERSION" ] || { echo "wheel 판 $got 가 기대 $VERSION 와 다름: $base" >&2; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ runner.os }}
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: test (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.test_timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: ${{ inputs.runner_windows }}
+            artifact: wheels-Windows
+            markers: ${{ inputs.pytest_marker_windows }}
+          - os: linux
+            runner: ${{ inputs.runner_linux }}
+            artifact: wheels-Linux
+            markers: ${{ inputs.pytest_marker_linux }}
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ALL_WHEELS_DIR: all-wheels
+      GH_TOKEN: ${{ secrets.private_token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: wheels
+
+      # 두 OS wheel 모음(설치 스크립트 같은 사용자 설치 경로 시험용 post_install 에서 사용)
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: all-wheels
+
+      - id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ inputs.uv_version }}
+
+      - name: pre_build 훅
+        if: inputs.pre_build != ''
+        shell: bash
+        env:
+          HOOK: ${{ inputs.pre_build }}
+        run: bash -c "$HOOK"
+
+      # 새 venv 에 wheel 을 파일 경로로 설치(같은 이름 PyPI 패키지가 끼어들지 않게), 제3자 의존성은 설치 인자대로
+      - name: 설치
+        shell: bash
+        env:
+          UV_PYTHON_DOWNLOADS: never
+          PYTHON_PATH: ${{ steps.py.outputs.python-path }}
+          INSTALL_ARGS: ${{ inputs.install_args }}
+        run: |
+          set -eu
+          ls wheels
+          uv venv --python "$PYTHON_PATH" .venv-test
+          if [ "$RUNNER_OS" = Windows ]; then bin=.venv-test/Scripts; py="$bin/python.exe"; else bin=.venv-test/bin; py="$bin/python"; fi
+          echo "VENV_PY=$py" >> "$GITHUB_ENV"
+          echo "VENV_BIN=$bin" >> "$GITHUB_ENV"
+          # shellcheck disable=SC2086
+          uv pip install --python "$py" $INSTALL_ARGS wheels/*.whl
+          uv export --frozen --only-dev --no-emit-project --no-hashes -q -o dev-requirements.txt
+          uv pip install --python "$py" -r dev-requirements.txt
+
+      - name: 모든 모듈이 확장 모듈인지 확인
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          "$VENV_PY" - <<'PY'
+          import importlib
+          import importlib.machinery as machinery
+          import os
+          import pkgutil
+
+          ext = tuple(machinery.EXTENSION_SUFFIXES)
+          mods = []
+          for name in os.environ["PACKAGES"].split():
+              pkg = importlib.import_module(name)
+              mods.append(pkg)
+              for info in pkgutil.iter_modules(pkg.__path__):
+                  mods.append(importlib.import_module(f"{name}.{info.name}"))
+          bad = [m.__name__ for m in mods if not m.__file__.endswith(ext)]
+          assert not bad, bad
+          print("확장 모듈", len(mods))
+          PY
+
+      # 설치본 대상 시험: 소스 폴더(src)가 import 경로에 끼지 않게 tests 만 옮겨 실행
+      - name: pytest(설치본)
+        shell: bash
+        env:
+          MARKERS: ${{ matrix.markers }}
+          EXTRA_FILES: ${{ inputs.pytest_extra_files }}
+        run: |
+          set -eu
+          dest=../installed-tests
+          mkdir -p "$dest"
+          cp -r tests pyproject.toml "$dest"/
+          for f in $EXTRA_FILES; do cp --parents "$f" "$dest"/; done
+          cd "$dest"
+          if [ -n "$MARKERS" ]; then
+            "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider -m "$MARKERS" tests
+          else
+            "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider tests
+          fi
+
+      - name: 기동 시험(smoke_command)
+        if: inputs.smoke_command != ''
+        shell: bash
+        env:
+          HOOK: ${{ inputs.smoke_command }}
+        run: bash -c "$HOOK"
+
+      - name: post_install 훅
+        if: inputs.post_install != ''
+        shell: bash
+        env:
+          HOOK: ${{ inputs.post_install }}
+        run: bash -c "$HOOK"
+
+  release:
+    needs: test
+    runs-on: ${{ inputs.runner_linux }}
+    timeout-minutes: 10
+    # Release 생성·파일 첨부
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+      CHANNEL: ${{ inputs.channel }}
+      SHA: ${{ inputs.ref }}
+      WHEELS_PER_PLATFORM: ${{ inputs.wheels_per_platform }}
+      NOTES: ${{ inputs.release_notes }}
+      WHEELS_DIR: wheels
+      ASSET_DIR: assets
+    steps:
+      # 첨부 파일 준비 훅이 저장소 스크립트를 쓰므로 체크아웃
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.release_python_version }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: wheels
+
+      - name: 첨부 파일 준비
+        if: inputs.prepare_assets != ''
+        env:
+          HOOK: ${{ inputs.prepare_assets }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p "$ASSET_DIR"
+          bash -c "$HOOK"
+
+      # 러너 기본 gh 사용. --clobber: 재실행해도 같은 이름 파일을 덮어씀
+      - name: Release 첨부
+        shell: bash
+        env:
+          ATTACH_FILES: ${{ inputs.attach_files }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          files=(wheels/*.whl)
+          printf '%s\n' "${files[@]}"
+          n=${#files[@]}
+          want=$((WHEELS_PER_PLATFORM * 2))
+          [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개)" >&2; exit 1; }
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            notes="${NOTES:-Cython 확장 모듈 wheel(Windows·Linux)과 첨부 파일}"
+            if [ "$CHANNEL" = dev ]; then
+              # 개발판: 태그가 없으므로 고정 sha 에 만들어 프리릴리스로
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
+            else
+              # 정식판: cut-release 가 만든 태그를 확인만 함
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes"
+            fi
+          fi
+          while IFS= read -r f; do
+            if [ -n "$f" ]; then files+=("$f"); fi
+          done <<< "$ATTACH_FILES"
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber

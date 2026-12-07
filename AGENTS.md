@@ -6,7 +6,7 @@
 
 ```bash
 uv run --with pytest pytest tests -q
-uvx --from actionlint-py actionlint
+uv run --no-project --with actionlint-py --with shellcheck-py actionlint
 ```
 
 ## 작업·반영

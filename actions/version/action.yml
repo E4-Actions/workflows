@@ -1,0 +1,34 @@
+name: version
+description: 커밋 기록(정식 vX.Y.Z 태그 + Conventional Commits)으로 다음 판을 계산한다. fetch-depth 0 체크아웃이 필요하다.
+inputs:
+  ref:
+    description: 판을 계산할 커밋(기본 현재 커밋)
+    required: false
+    default: HEAD
+outputs:
+  next:
+    description: 다음 정식판(예 0.2.0)
+    value: ${{ steps.calc.outputs.next }}
+  label:
+    description: 공통 표기(예 0.2.0.dev15-ge56f1a2, 정식이면 0.2.0)
+    value: ${{ steps.calc.outputs.label }}
+  python:
+    description: PEP 440 판(예 0.2.0.dev15, 정식이면 0.2.0)
+    value: ${{ steps.calc.outputs.python }}
+  count:
+    description: 기준 태그 뒤 커밋 수
+    value: ${{ steps.calc.outputs.count }}
+  sha:
+    description: ref 의 전체 커밋 sha
+    value: ${{ steps.calc.outputs.sha }}
+  is_release:
+    description: ref 가 정식 태그 자체이면 true
+    value: ${{ steps.calc.outputs.is_release }}
+runs:
+  using: composite
+  steps:
+    - id: calc
+      shell: bash
+      env:
+        REF: ${{ inputs.ref }}
+      run: python3 "$GITHUB_ACTION_PATH/version.py" --repo "$GITHUB_WORKSPACE" --ref "$REF" --github-output "$GITHUB_OUTPUT"

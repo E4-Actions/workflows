@@ -1,0 +1,127 @@
+# 개발판 프리릴리스·git 태그·이미지 판 중 최근 keep 개만 남기는 재사용 워크플로
+# 지울 목록은 scripts/prune_plan.py 가 계산한다(가드는 그 스크립트 설명 참고). dry_run 기본값은 true.
+# 호출 쪽 `permissions` 가 상한: contents: write(Release·태그 삭제), packages: write(이미지 판 삭제)
+name: prune-dev
+
+on:
+  workflow_call:
+    inputs:
+      keep:
+        description: 종류별로 남길 최근 개발판 수
+        type: number
+        default: 5
+      dry_run:
+        description: true 면 지울 목록만 출력(기본 true. 실제로 지우려면 false 를 명시)
+        type: boolean
+        default: true
+      image:
+        description: 이미지 판도 정리할 때 레지스트리 포함 이미지 이름(<레지스트리>/<소유자>/<이름>). 빈 값이면 Release·태그만
+        type: string
+        default: ''
+      owner_type:
+        description: 이미지 소유자 종류(orgs 또는 users)
+        type: string
+        default: orgs
+      runner:
+        description: 러너 라벨
+        type: string
+        default: ubuntu-latest
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v1
+    secrets:
+      token:
+        description: 패키지 삭제 권한이 있는 토큰(선택, 기본 GITHUB_TOKEN)
+        required: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: prune-dev
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.token || github.token }}
+      KEEP: ${{ inputs.keep }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      IMAGE: ${{ inputs.image }}
+      OWNER_TYPE: ${{ inputs.owner_type }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+
+      - name: 입력 검증
+        run: |
+          set -eu
+          case "$OWNER_TYPE" in orgs|users) ;; *) echo "owner_type 은 orgs 또는 users: $OWNER_TYPE" >&2; exit 1 ;; esac
+          printf '%s' "$KEEP" | grep -Eq '^[1-9][0-9]*$' || { echo "keep 은 1 이상 정수: $KEEP" >&2; exit 1; }
+
+      - name: 현황 수집
+        run: |
+          set -eu
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {tag_name, prerelease}' | jq -s '.' > releases.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq '.[].ref | sub("^refs/tags/"; "")' | jq -R -s 'split("\n") | map(select(length > 0))' > tags.json
+          echo '[]' > versions.json
+          if [ -n "$IMAGE" ]; then
+            rest="${IMAGE#*/}"
+            owner="${rest%%/*}"
+            name="${rest#*/}"
+            [ "$owner" != "$rest" ] || { echo "image 형식 오류(<레지스트리>/<소유자>/<이름>): $IMAGE" >&2; exit 1; }
+            encoded="${name//\//%2F}"
+            gh api --paginate "$OWNER_TYPE/$owner/packages/container/$encoded/versions?per_page=100" \
+              --jq '.[] | {id, tags: (.metadata.container.tags // [])}' | jq -s '.' > versions.json
+          fi
+          jq -n --slurpfile r releases.json --slurpfile t tags.json --slurpfile v versions.json \
+            '{releases: $r[0], tags: $t[0], versions: $v[0]}' > state.json
+
+      - name: 정리 계획
+        run: |
+          set -eu
+          python3 .workflows/scripts/prune_plan.py --keep "$KEEP" < state.json > plan.json
+          {
+            echo "## 개발판 정리 계획 (dry_run=$DRY_RUN, keep=$KEEP)"
+            echo '```json'
+            jq '.' plan.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Release 삭제
+        if: inputs.dry_run == false
+        run: |
+          set -eu
+          jq -r '.delete_releases[]' plan.json | while read -r tag; do
+            echo "Release 삭제: $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          done
+
+      - name: git 태그 삭제
+        if: inputs.dry_run == false
+        run: |
+          set -eu
+          jq -r '.delete_tags[]' plan.json | while read -r tag; do
+            echo "태그 삭제: $tag"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"
+          done
+
+      - name: 이미지 판 삭제
+        if: inputs.dry_run == false && inputs.image != ''
+        run: |
+          set -eu
+          rest="${IMAGE#*/}"
+          owner="${rest%%/*}"
+          name="${rest#*/}"
+          encoded="${name//\//%2F}"
+          jq -r '.delete_versions[] | "\(.id) \(.tags | join(","))"' plan.json | while read -r id tags; do
+            echo "이미지 판 삭제: $id ($tags)"
+            gh api -X DELETE "$OWNER_TYPE/$owner/packages/container/$encoded/versions/$id"
+          done

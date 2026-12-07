@@ -1,0 +1,119 @@
+# 수동 실행 입구: 기준 브랜치 HEAD 의 다음 정식판을 계산하고 주석 태그 vX.Y.Z 를 단다.
+# GITHUB_TOKEN 으로 만든 태그는 다른 워크플로를 띄우지 않으므로, 호출 쪽이 같은 실행 안에서 이 출력(tag·version·sha)을
+# python-wheels·docker-image 의 ref·version·release_tag(channel: release)로 넘겨 빌드를 잇는다.
+# dry_run 이면 다음 판만 출력하고 태그를 만들지 않는다(호출 쪽은 빌드 잡을 `if: !inputs.dry_run` 로 건너뜀).
+# 호출 쪽 `permissions` 에 contents: write 가 있어야 태그를 만들 수 있다.
+name: cut-release
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: true 면 태그 없이 다음 판만 출력
+        type: boolean
+        default: true
+      branch:
+        description: 판을 낼 기준 브랜치
+        type: string
+        default: main
+      runner:
+        description: 러너 라벨
+        type: string
+        default: ubuntu-latest
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v1
+    outputs:
+      tag:
+        description: 정식 태그(vX.Y.Z)
+        value: ${{ jobs.cut.outputs.tag }}
+      version:
+        description: 정식판(X.Y.Z, 파이썬 판과 같음)
+        value: ${{ jobs.cut.outputs.version }}
+      sha:
+        description: 태그를 단 고정 커밋 sha
+        value: ${{ jobs.cut.outputs.sha }}
+
+permissions:
+  contents: write
+
+# 판 계산과 태그 생성이 겹치지 않게 차례로(취소하지 않음)
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+      version: ${{ steps.next.outputs.version }}
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      # 기준 브랜치 HEAD 를 한 번만 읽어 고정: 이후 단계는 모두 이 sha 만 씀
+      - id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -eu
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "HEAD sha 읽기 실패: $sha" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.head.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+
+      - id: calc
+        env:
+          SHA: ${{ steps.head.outputs.sha }}
+        run: python3 .workflows/actions/version/version.py --repo "$GITHUB_WORKSPACE" --ref "$SHA" --github-output "$GITHUB_OUTPUT"
+
+      - id: next
+        env:
+          IS_RELEASE: ${{ steps.calc.outputs.is_release }}
+          NEXT: ${{ steps.calc.outputs.next }}
+          COUNT: ${{ steps.calc.outputs.count }}
+          LABEL: ${{ steps.calc.outputs.label }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          set -eu
+          if [ "$IS_RELEASE" = true ]; then
+            echo "이미 정식 태그가 달린 커밋: v$NEXT ($SHA). 새 커밋 없이 판을 낼 수 없음" >&2
+            exit 1
+          fi
+          {
+            echo "## 다음 판: v$NEXT (dry_run=$DRY_RUN)"
+            echo "- 기준 태그 뒤 커밋 수: $COUNT"
+            echo "- 개발판 표기: $LABEL"
+            echo "- 커밋: $SHA"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "tag=v$NEXT" >> "$GITHUB_OUTPUT"
+          echo "version=$NEXT" >> "$GITHUB_OUTPUT"
+
+      - name: 주석 태그 생성
+        if: inputs.dry_run == false
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+          SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          set -eu
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; then
+            echo "태그가 이미 있음: $TAG" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG"
