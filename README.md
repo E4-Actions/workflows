@@ -28,7 +28,7 @@
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
-| `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`)·latest 표시(`mark-latest`) |
+| `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |
 | `scripts/create_dist_repo.py` | 공개 배포 저장소 `<이름>-dist` 생성 |
 | `templates/dist/` | 배포 저장소 첫 커밋용 README·LICENSE 템플릿 |
 | `tests/` | 위 스크립트의 pytest |
@@ -79,7 +79,8 @@
 | `release_python_version` | | `3.12` | Release 잡 파이썬 |
 | `dist_repo` | | 빈 값 | 공개 배포 저장소 `owner/repo`. 있으면 정식판 Release 를 그곳으로 복사(빈 값이면 아래 배포 기능 전부 꺼짐) |
 | `dist_expect` | `dist_repo` 가 있으면 | 빈 값 | 배포 첨부 이름 패턴(줄바꿈 구분 fnmatch, `SHA256SUMS` 제외) |
-| `dist_smoke` | | 빈 값 | 복사 뒤 로그인 없이 받아 보는 시험 명령(bash). 환경 변수 `DIST_TAG_URL` |
+| `dist_smoke` | `dist_branch_files` 가 있으면 | 빈 값 | 복사 뒤 로그인 없이 받아 보는 시험 명령(bash). 환경 변수 `DIST_TAG_URL`·`DIST_STAGING_URL`(staging 을 썼을 때만) |
+| `dist_branch_files` | | 빈 값 | 배포 저장소 main 에 둘 소스 Release 첨부(공백·줄바꿈 구분, 각 `<첨부>[=<브랜치 경로>]`). 아래 "main 브랜치 파일" 참고. 빈 값이면 브랜치를 건드리지 않음 |
 | `runner_dist` | | `ubuntu-latest` | 배포 복사·latest 표시 잡 러너. App 키가 올라가므로 일회용 러너(GitHub 호스트 또는 ephemeral self-hosted) 권장 |
 | `workflows_ref` | | `v1` | `publish_dist.py` 를 받을 이 저장소 ref(호출 쪽 `@` 값과 같게) |
 | `build_timeout_minutes`·`test_timeout_minutes` | | 30·25 | 잡 제한 시간 |
@@ -127,7 +128,7 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
 
 동작(정식판이고 `dist_repo` 가 있을 때만):
 
-1. `check-inputs`: 두 secret 이나 `dist_expect` 가 비면 빌드 전에 실패. 이어서 설치 토큰을 발급해 본다(저장소 하나·`contents: write`).
+1. `check-inputs`: 두 secret 이나 `dist_expect` 가 비거나, `dist_branch_files` 가 있는데 `dist_smoke` 가 비면 빌드 전에 실패. 이어서 설치 토큰을 발급해 본다(저장소 하나·`contents: write`).
    App 이 그 저장소에 설치되지 않았거나 Contents 쓰기 권한이 없거나 키가 폐기됐으면 발급이 실패한다. 발급된 토큰으로 `gh api repos/<dist_repo>` 가 되는지도 본다.
 2. `dist-publish` 잡(`release` 뒤, `runner_dist`): 소스 Release 첨부를 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다(`publish_dist.py publish`).
    호출 쪽 저장소를 checkout 하지 않고 호출 쪽 훅(`pre_build`·`prepare_assets`·`post_install`·`smoke_command`)이 하나도 돌지 않는 별도 잡이다.
@@ -138,6 +139,8 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
 3. `dist_smoke` 가 있으면 `dist-smoke` 잡(`dist-publish` 뒤, python-wheels 안에 인라인)이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고
    (`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`), 성공하면 `dist-latest` 잡이 latest 로 표시한다.
    `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).
+   `dist_branch_files` 가 있으면 `dist-publish` 가 staging 커밋 sha(잡 출력 `staging_sha`)를 내고, smoke 는 `DIST_STAGING_URL` 로 그 커밋의 파일을,
+   `dist-latest` 는 latest 표시 뒤 main 을 그 커밋으로 fast-forward 한다(아래 "main 브랜치 파일").
 4. latest 는 그 태그가 배포 저장소 정식판 중 가장 높을 때만 붙는다. 지난 판을 다시 복사해도 최신 표시가 되돌아가지 않는다.
 
 `dist_smoke` 요건: 첨부된 설치 스크립트는 배포 저장소 주소(`$DIST_TAG_URL/...`)에서 받아야 한다. 비공개 소스 저장소 이름이나 `gh`·토큰을 쓰면
@@ -149,7 +152,34 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
         bash install.sh
 ```
 
-`dist-smoke.yml` 은 같은 단계를 단독 `workflow_dispatch`(입력 `dist_repo`·`tag`·`command`)로 돌려, 공개된 배포 Release 로 시험 배선을 미리 확인하는 용도다.
+### main 브랜치 파일(`dist_branch_files`)
+
+설치 스크립트처럼 늘 최신이어야 하는 파일을 배포 저장소 main 에 두어 `https://github.com/<owner>/X-dist/raw/main/<파일>` 로 받게 한다.
+raw 응답은 `text/plain; charset=utf-8` 이라 Windows PowerShell 5.1 도 `irm … | iex` 로 한글이 깨지지 않는다(Release 첨부는 `application/octet-stream`).
+main 은 smoke 를 통과한 커밋으로만 옮긴다.
+
+```yaml
+      dist_branch_files: install.sh install.ps1 config.example.yaml dist-README.md=README.md
+      dist_smoke: |
+        if [ -n "${DIST_STAGING_URL:-}" ]; then curl -fsSL "$DIST_STAGING_URL/install.sh" | bash; fi
+```
+
+1. 항목은 `<소스 Release 첨부 이름>[=<브랜치 경로>]` 이다(경로를 빼면 같은 이름). 경로가 절대 경로이거나 `..`·빈 구간이 있거나 `.github/` 아래면
+   `publish_dist.py` 가 사용법 오류(종료 코드 2)로 멈춘다. 같은 경로가 둘이어도 오류다.
+2. `dist_expect` 에 맞는 첨부는 Release 에도 올라가고 브랜치에도 쓰인다. `dist_expect` 에 안 맞는 첨부(예 `dist-README.md`)는 브랜치 전용이라
+   배포 Release 업로드·`SHA256SUMS`·첨부 검사에서 빠진다. 소스 Release 에 없는 항목이 있으면 올리기 전에 실패한다.
+3. `dist-publish` 는 첨부를 git data API 로 `staging` 브랜치에 한 커밋(부모 = 그때의 main)으로 쓴다. blob 은 base64 로 올려 BOM·줄바꿈 바이트를 그대로 둔다.
+   `staging` 은 실행마다 다시 만든다(`force`). main 과 tree 가 같으면 커밋을 만들지 않고 main sha 를 쓴다. 공개(draft 해제) 전에 쓰므로 실패하면 Release 는 draft 로 남는다.
+4. 그 태그가 배포 저장소 정식판 중 가장 높지 않으면(옛 판 재복사) staging 을 건드리지 않고 `staging_sha` 는 빈 값이다. 이때 smoke 에는
+   `DIST_STAGING_URL` 이 비어 있고 main 도 옮기지 않는다. smoke 명령은 `DIST_STAGING_URL` 이 빈 경우를 처리해야 한다.
+5. smoke 의 `DIST_STAGING_URL=https://github.com/<dist_repo>/raw/<staging_sha>` 는 사용자 주소(`raw/main`)와 같은 경로를 커밋 sha 로 고정한 것이다
+   (`raw/<브랜치>` 는 5분 캐시라 직전 바이트를 줄 수 있음).
+6. `dist-latest` 는 latest 표시 뒤 `PATCH refs/heads/main`(`force=false`)로 main 을 `staging_sha` 로 fast-forward 한다. 그사이 main 이 다른 커밋으로
+   옮겨졌으면 GitHub 이 거부해 잡이 실패한다. 더 높은 판이 이미 있으면(latest 표시를 건너뛰면) main 도 옮기지 않는다.
+   fast-forward 거부로 실패하면 `dist-latest` 재실행으로는 풀리지 않는다. `dist-publish` 부터 다시 돌려 staging 을 새 main 기준으로 다시 만든다.
+7. App 은 Contents 쓰기만 있으면 된다(`.github/` 아래는 쓰지 않으므로 Workflows 권한 불필요). main·staging 을 막는 룰셋이 있으면 App 을 우회 대상에 넣는다.
+
+`dist-smoke.yml` 은 같은 단계를 단독 `workflow_dispatch`(입력 `dist_repo`·`tag`·`command`, 선택 `staging_sha`)로 돌려, 공개된 배포 Release 로 시험 배선을 미리 확인하는 용도다.
 python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호출은 `@v1` 고정이라 판이 어긋나서 python-wheels 는 인라인으로 둔다).
 
 ### 배포 순서
@@ -166,6 +196,9 @@ python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호�
    DIST_GH_TOKEN=<배포 저장소 쓰기 토큰> uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag vX.Y.Z --expect expect.txt
    ```
 3. `dist_smoke` 를 쓰는 경우 로컬로 복사했다면 `publish_dist.py mark-latest --dist owner/X-dist --tag vX.Y.Z` 로 latest 를 올린다.
+   `dist_branch_files` 를 쓰면 복사에 같은 `--branch-files` 를 주고, 나온 `staging_sha` 로 시험한 뒤 `mark-latest … --promote <staging_sha>` 로 main 을 옮긴다.
+   `dist-latest` 잡이 일시적 오류(네트워크·토큰 발급)로 실패했으면 그 잡만 재실행해도 된다(latest 표시는 멱등이고 `staging_sha` 는 `dist-publish` 잡 출력으로 남아 있음).
+   fast-forward 거부(그사이 main 이동)로 실패했으면 `dist-publish` 부터 재실행한다(staging 을 새 main 기준으로 다시 만듦).
 4. 호출 워크플로의 이미지 잡을 재실행한다.
 
 ### scripts/publish_dist.py
@@ -176,9 +209,9 @@ python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호�
 ```bash
 # 복사(지난 판 backfill 도 같은 명령). --expect 는 패턴 파일 또는 패턴, 여러 번 가능
 uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag v1.2.3 \
-  --expect expect.txt [--latest auto|false] [--work <폴더>]
-# 가장 높은 정식판일 때만 latest 로 표시(아니면 아무것도 안 하고 성공)
-uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1.2.3
+  --expect expect.txt [--latest auto|false] [--work <폴더>] [--branch-files <첨부>[=<브랜치 경로>]]...
+# 가장 높은 정식판일 때만 latest 로 표시(아니면 아무것도 안 하고 성공). --promote 는 표시 뒤 main fast-forward(빈 값이면 생략)
+uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1.2.3 [--promote <staging_sha>]
 ```
 
 - 정식판 태그(`vX.Y.Z`)만 받는다. 새 Release 는 draft 로 만들고 첨부를 모두 올린 뒤 공개한다. 이미 있으면 `--clobber` 로 덮어쓴다. `SHA256SUMS` 는 항상 마지막에 올린다.
@@ -186,6 +219,8 @@ uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1
 - Release 제목·노트는 고정 문구뿐이다(소스 노트·`--generate-notes` 는 비공개 커밋 제목이 샐 수 있어 쓰지 않음). 태그는 배포 저장소 기본 브랜치 기준이다.
 - 첨부를 올린 뒤 공개(·latest 변경) 전에 검사한다. 첨부 이름이 expect 패턴(패턴마다 정확히 하나, 안 맞는 첨부 없음)과 `SHA256SUMS` 에 정확히 맞고, 줄 수가 첨부 수 − 1 이며, 첨부 크기가 로컬과 같은지 본다. 다르면 종료 코드 1 이고 draft 는 draft 로, 공개본은 latest 를 건드리지 않고 남는다.
 - `--latest auto`(기본)는 가장 높은 정식판일 때만 latest, `false` 는 항상 latest 아님.
+- `--branch-files` 는 `staging` 브랜치에 한 커밋으로 쓴다(위 "main 브랜치 파일"). 출력 JSON 의 `staging_sha` 는 쓴 커밋(main 과 같으면 main sha), 브랜치 첨부가 없거나 옛 판이면 빈 값.
+- `mark-latest` 출력의 `promoted` 는 옮긴 main sha(안 옮겼으면 빈 값). fast-forward 가 아니면 종료 코드 1.
 
 ### scripts/create_dist_repo.py
 

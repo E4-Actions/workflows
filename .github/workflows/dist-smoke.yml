@@ -17,9 +17,13 @@ on:
         type: string
         required: true
       command:
-        description: "시험 명령(bash). 환경 변수 DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>"
+        description: "시험 명령(bash). 환경 변수 DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>, DIST_STAGING_URL(staging_sha 가 있을 때만)"
         type: string
         required: true
+      staging_sha:
+        description: "시험할 배포 저장소 커밋 sha(40자, 선택). 있으면 DIST_STAGING_URL=https://github.com/<dist_repo>/raw/<staging_sha>"
+        type: string
+        default: ''
       runner_linux:
         description: Linux 러너 라벨
         type: string
@@ -42,6 +46,10 @@ on:
         description: "시험 명령(bash). 예: curl -fsSL \"$DIST_TAG_URL/SHA256SUMS\""
         type: string
         required: true
+      staging_sha:
+        description: "시험할 배포 저장소 커밋 sha(40자, 선택). 있으면 DIST_STAGING_URL=https://github.com/<dist_repo>/raw/<staging_sha>"
+        type: string
+        default: ''
       runner_linux:
         description: Linux 러너 라벨
         type: string
@@ -72,15 +80,19 @@ jobs:
         env:
           DIST_REPO: ${{ inputs.dist_repo }}
           TAG: ${{ inputs.tag }}
+          STAGING_SHA: ${{ inputs.staging_sha }}
         run: |
           set -eu
           printf '%s' "$DIST_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "dist_repo 형식 오류: $DIST_REPO" >&2; exit 1; }
           printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag 는 vX.Y.Z: $TAG" >&2; exit 1; }
+          if [ -n "$STAGING_SHA" ] && ! printf '%s' "$STAGING_SHA" | grep -Eq '^[0-9a-f]{40}$'; then echo "staging_sha 는 40자 sha 또는 빈 값: $STAGING_SHA" >&2; exit 1; fi
 
       # GH_TOKEN·GITHUB_TOKEN 을 환경에 넣지 않는다
+      # DIST_STAGING_URL: 사용자 주소(raw/main)와 같은 raw 경로를 커밋 sha 로 고정(raw 5분 캐시와 무관). staging 을 안 썼으면 빈 값
       - name: 시험 명령
         shell: bash
         env:
           DIST_TAG_URL: https://github.com/${{ inputs.dist_repo }}/releases/download/${{ inputs.tag }}
+          DIST_STAGING_URL: ${{ inputs.staging_sha != '' && format('https://github.com/{0}/raw/{1}', inputs.dist_repo, inputs.staging_sha) || '' }}
           HOOK: ${{ inputs.command }}
         run: bash -c "$HOOK"
