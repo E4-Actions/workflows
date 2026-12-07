@@ -1,16 +1,21 @@
-{name} - Copyright (c) {year} {owner}. All rights reserved.
+MIT License
 
-[한국어]
-이 소프트웨어(이하 "소프트웨어")의 설치와 사용은 무료로 허가한다. 다만 아래는 허용하지 않는다.
-  - 소프트웨어 또는 그 일부의 재배포(복제본 공유, 다른 곳에 올리기, 다른 제품에 포함 포함)
-  - 역공학, 역컴파일, 역어셈블 등 소스를 얻으려는 행위
-  - 소프트웨어의 수정 및 이를 바탕으로 한 파생물 제작
-저작권은 {owner} 가 가진다. 소프트웨어는 어떠한 보증 없이 "있는 그대로" 제공되며, 사용으로 생긴 문제에 저작권자는 책임지지 않는다.
+Copyright (c) {year} {owner}
 
-[English]
-Permission is granted to install and use this software (the "Software") free of charge. The following is NOT permitted:
-  - Redistribution of the Software or any part of it (sharing copies, re-hosting, or bundling it into other products)
-  - Reverse engineering, decompiling, or disassembling the Software to obtain its source
-  - Modifying the Software or creating derivative works from it
-All rights are reserved by {owner}. The Software is provided "as is" without warranty of any kind, and the copyright holder
-is not liable for any damages arising from its use.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

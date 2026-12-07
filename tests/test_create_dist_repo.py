@@ -29,9 +29,9 @@ def test_render_library_readme_has_no_install_section():
     assert "SHA256SUMS" in readme and "<!--" not in readme
 
 
-def test_license_has_both_languages_and_holder():
+def test_license_is_mit_with_holder_and_year():
     text = create_dist_repo.render("acme", "app", False, 2026)["LICENSE"]
-    assert "2026 acme" in text and "[한국어]" in text and "[English]" in text
+    assert text.startswith("MIT License\n\nCopyright (c) 2026 acme\n")
 
 
 def test_dry_run_prints_plan_and_calls_nothing(monkeypatch, capsys):

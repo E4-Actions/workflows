@@ -8,7 +8,7 @@
 `templates/dist/README.md`·`LICENSE`(자리표시 `{name}`·`{owner}`·`{year}`)로 첫 커밋을 올리고 Issues·Wiki·Projects 를 끈다.
 이미 저장소가 있으면 아무것도 바꾸지 않고 건너뛴다. `--dry-run` 은 `gh` 를 부르지 않고 계획만 출력한다.
 `--library`: 설치 스크립트가 없는 라이브러리용(README 에 설치 절 대신 wheel·SHA256SUMS 받기 안내).
-LICENSE 문구는 사용자 확인 전 초안이다(`templates/dist/LICENSE`).
+LICENSE 는 MIT 원문이다(`Copyright (c) <실행 연도> <owner>`).
 
 예: create_dist_repo.py --owner E4-Actions --name rtsp-endpoint --dry-run
 출력: stdout 한 줄 JSON. 종료 코드: 0 성공, 1 실패, 2 사용법 오류.

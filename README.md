@@ -161,7 +161,7 @@ uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1
 uv run --script scripts/create_dist_repo.py --owner <owner> --name X [--visibility public|private] [--library] [--dry-run]
 ```
 
-`<owner>/X-dist` 를 만들고(이미 있으면 건너뜀) `templates/dist/` 의 README·LICENSE 로 첫 커밋을 올리며 Issues·Wiki·Projects 를 끈다.
+`<owner>/X-dist` 를 만들고(이미 있으면 건너뜀) `templates/dist/` 의 README·LICENSE(MIT)로 첫 커밋을 올리며 Issues·Wiki·Projects 를 끈다.
 `--library` 는 설치 스크립트가 없는 라이브러리용(README 에 설치 절 대신 wheel·`SHA256SUMS` 받기 안내). `--dry-run` 은 `gh` 를 부르지 않고 계획만 출력한다.
 
 ## docker-image
