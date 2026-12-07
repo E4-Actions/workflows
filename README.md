@@ -133,7 +133,7 @@ HEAD 가 이미 정식 태그면 오류. 호출 쪽은 이 출력을 `python-whe
 
 ```bash
 uv run --with pytest pytest tests -q
-uvx --from actionlint-py actionlint
+uv run --no-project --with actionlint-py --with shellcheck-py actionlint
 ```
 
 판은 `vX.Y.Z` 주석 태그를 달고 이동 태그 `v1` 을 옮긴다.

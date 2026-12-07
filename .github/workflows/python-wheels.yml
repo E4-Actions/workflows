@@ -221,16 +221,18 @@ jobs:
       # 빌드 스크립트의 검사 외 추가 검사: 심볼·디버그 섹션이 남지 않아야 함
       - name: 심볼 테이블 검사(Linux)
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           set -eu
           mkdir -p check
           for w in dist/wheels/*.whl; do (cd check && "$LINUX_PY_DIR/bin/python" -m zipfile -e "../$w" .); done
+          find check -name '*.so' > so-list.txt
           fail=0
-          for so in $(find check -name '*.so'); do
+          while IFS= read -r so; do
             if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
             out=$(nm "$so" 2>&1 || true)
             case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
-          done
+          done < so-list.txt
           exit "$fail"
 
       - name: wheel 수·태그·판 확인
@@ -239,18 +241,21 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -eu
-          ls dist/wheels
-          n=$(ls dist/wheels/*.whl | wc -l)
+          shopt -s nullglob
+          wheels=(dist/wheels/*.whl)
+          printf '%s\n' "${wheels[@]}"
+          n=${#wheels[@]}
           [ "$n" -eq "$WHEELS_PER_PLATFORM" ] || { echo "wheel 수 $n 개(기대 $WHEELS_PER_PLATFORM 개)" >&2; exit 1; }
           pytag="cp$(printf '%s' "$PY_VERSION" | tr -d .)"
-          if ls dist/wheels/*.whl | grep -v -- "-$pytag-$pytag-"; then echo "$pytag 태그 아님" >&2; exit 1; fi
-          if [ "$RUNNER_OS" = Linux ] && ! ls dist/wheels/*.whl | grep -q "$LINUX_PLAT"; then
-            echo "$LINUX_PLAT 태그 아님" >&2; exit 1
-          fi
-          # 파일 이름의 판(두 번째 `-` 앞)이 강제한 판과 같아야 함(정규화된 PEP 440 판)
-          for w in dist/wheels/*.whl; do
-            got=$(basename "$w" | cut -d- -f2)
-            [ "$got" = "$VERSION" ] || { echo "wheel 판 $got 가 기대 $VERSION 와 다름: $w" >&2; exit 1; }
+          for w in "${wheels[@]}"; do
+            base=$(basename "$w")
+            case "$base" in *"-$pytag-$pytag-"*) ;; *) echo "$pytag 태그 아님: $base" >&2; exit 1 ;; esac
+            if [ "$RUNNER_OS" = Linux ]; then
+              case "$base" in *"$LINUX_PLAT"*) ;; *) echo "$LINUX_PLAT 태그 아님: $base" >&2; exit 1 ;; esac
+            fi
+            # 파일 이름의 판(첫 `-` 와 둘째 `-` 사이)이 강제한 판과 같아야 함
+            got=$(printf '%s' "$base" | cut -d- -f2)
+            [ "$got" = "$VERSION" ] || { echo "wheel 판 $got 가 기대 $VERSION 와 다름: $base" >&2; exit 1; }
           done
 
       - uses: actions/upload-artifact@v4
@@ -432,12 +437,15 @@ jobs:
 
       # 러너 기본 gh 사용. --clobber: 재실행해도 같은 이름 파일을 덮어씀
       - name: Release 첨부
+        shell: bash
         env:
           ATTACH_FILES: ${{ inputs.attach_files }}
         run: |
           set -eu
-          ls -l wheels
-          n=$(ls wheels/*.whl | wc -l)
+          shopt -s nullglob
+          files=(wheels/*.whl)
+          printf '%s\n' "${files[@]}"
+          n=${#files[@]}
           want=$((WHEELS_PER_PLATFORM * 2))
           [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개)" >&2; exit 1; }
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -450,7 +458,6 @@ jobs:
               gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes"
             fi
           fi
-          files=(wheels/*.whl)
           while IFS= read -r f; do
             if [ -n "$f" ]; then files+=("$f"); fi
           done <<< "$ATTACH_FILES"
