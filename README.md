@@ -83,7 +83,7 @@
 | `workflows_ref` | | `v1` | `publish_dist.py` 를 받을 이 저장소 ref(호출 쪽 `@` 값과 같게) |
 | `build_timeout_minutes`·`test_timeout_minutes` | | 30·25 | 잡 제한 시간 |
 
-secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_token`(`dist_repo` 가 있으면 필수) → 배포 저장소 쓰기용 토큰, 아래 "공개 배포" 참고. 훅 환경 변수: `VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`(시험 잡), `RELEASE_TAG`·`WHEELS_DIR`·`ASSET_DIR`(Release 잡).
+secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_app_id`·`dist_app_private_key`(`dist_repo` 가 있으면 필수) → 배포 저장소 쓰기용 GitHub App, 아래 "공개 배포" 참고. 훅 환경 변수: `VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`(시험 잡), `RELEASE_TAG`·`WHEELS_DIR`·`ASSET_DIR`(Release 잡).
 출력은 없다(산출물은 Release 첨부와 `wheels-<OS>` artifact). Release 잡은 `contents: write` 를 쓰므로 호출 쪽에서 허용해야 한다.
 
 ## 공개 배포(`dist_repo`)
@@ -91,8 +91,19 @@ secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_token`(`dist_repo` 
 규칙: 프로그램 `X` 의 공개 배포는 `X-dist` 저장소다. 소스 저장소는 비공개이고, 설치하는 사람은 로그인 없이
 `https://github.com/<owner>/X-dist/releases/...` 에서 받는다. 개발판은 복사하지 않고 정식판(`vX.Y.Z`)만 복사한다.
 
-쓰는 법: 호출 쪽 `python-wheels` 에 `dist_repo`(예 `owner/X-dist`)·`dist_expect`·secret `dist_token`(= 호출 쪽 secret `DIST_TOKEN`)을 준다.
-`DIST_TOKEN` 은 대상 `*-dist` 저장소 하나에만 Contents read/write 를 준 fine-grained PAT 로 한다.
+쓰는 법: 호출 쪽 `python-wheels` 에 `dist_repo`(예 `owner/X-dist`)·`dist_expect`·secret `dist_app_id`·`dist_app_private_key`(호출 쪽 secret 이름은 `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY`)를 준다.
+배포 저장소 쓰기는 GitHub App 설치 토큰으로 한다(만료되는 개인 토큰을 쓰지 않음). 필요한 잡마다 `actions/create-github-app-token` 으로
+그 `*-dist` 저장소 하나·`contents: write` 로 한정한 토큰을 단계에서 발급한다.
+
+GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
+
+1. 조직 설정 → Developer settings → GitHub Apps → New GitHub App(조직 소유로).
+2. Webhook 은 끈다(Active 해제). Repository permissions 에서 Contents: Read and write 만 주고 나머지는 모두 No access.
+3. 만든 뒤 Install App 으로 조직에 설치하고 Only select repositories 에서 `*-dist` 저장소만 고른다(새 `*-dist` 를 만들면 여기에 추가).
+4. Generate a private key 로 개인 키(`.pem`)를 만든다. App ID(또는 Client ID)와 키 전문을 호출 쪽 저장소(또는 조직) secret
+   `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY` 로 넣는다.
+
+키 교체: 같은 App 설정에서 새 개인 키를 만들고 → secret `DIST_APP_PRIVATE_KEY` 를 새 키로 바꾸고 → 정식판 복사(또는 `check-inputs`)가 성공하는 것을 확인한 뒤 → 옛 키를 삭제한다.
 
 ```yaml
   wheels:
@@ -107,15 +118,16 @@ secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_token`(`dist_repo` 
         install.ps1
       dist_smoke: curl -fsSL "$DIST_TAG_URL/SHA256SUMS" -o /dev/null
     secrets:
-      dist_token: ${{ secrets.DIST_TOKEN }}
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
 ```
 
 동작(정식판이고 `dist_repo` 가 있을 때만):
 
-1. `check-inputs`: `dist_token`·`dist_expect` 가 비면 빌드 전에 실패. `gh api repos/<dist_repo> --jq .permissions.push` 가 `true` 인지도 본다.
-   이 검사는 토큰 만료·폐기와 저장소 미선택은 확실히 잡지만, fine-grained PAT 의 Contents 권한까지 반영하는지는 문서로 확인하지 못했다. 마지막 확인은 복사 단계의 실제 쓰기다.
+1. `check-inputs`: 두 secret 이나 `dist_expect` 가 비면 빌드 전에 실패. 이어서 설치 토큰을 발급해 본다(저장소 하나·`contents: write`).
+   App 이 그 저장소에 설치되지 않았거나 Contents 쓰기 권한이 없거나 키가 폐기됐으면 발급이 실패한다. 발급된 토큰으로 `gh api repos/<dist_repo>` 가 되는지도 본다.
 2. `release` 잡 끝: 소스 Release 첨부를 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다(`publish_dist.py publish`).
-   `dist_token` 은 이 단계 env 에만 있고 `prepare_assets` 등 호출 쪽 훅에는 노출되지 않는다.
+   설치 토큰은 호출자 훅이 끝난 뒤 발급해 이 단계 env 에만 있고 `prepare_assets` 등 호출 쪽 훅에는 노출되지 않는다.
 3. `dist_smoke` 가 있으면 `dist-smoke` 잡이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고(`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`),
    성공하면 `dist-latest` 잡이 latest 로 표시한다. `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).
 4. latest 는 그 태그가 배포 저장소 정식판 중 가장 높을 때만 붙는다. 지난 판을 다시 복사해도 최신 표시가 되돌아가지 않는다.
@@ -131,7 +143,7 @@ secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_token`(`dist_repo` 
 1. 원인을 고친다(토큰 만료, 첨부 패턴 불일치 등).
 2. 실패한 잡을 재실행한다(`release` 의 복사 단계는 `--clobber` 라 다시 돌려도 안전하다). 또는 로컬에서 같은 명령을 직접 실행한다.
    ```bash
-   DIST_GH_TOKEN=<dist_token> uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag vX.Y.Z --expect expect.txt
+   DIST_GH_TOKEN=<배포 저장소 쓰기 토큰> uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag vX.Y.Z --expect expect.txt
    ```
 3. `dist_smoke` 를 쓰는 경우 로컬로 복사했다면 `publish_dist.py mark-latest --dist owner/X-dist --tag vX.Y.Z` 로 latest 를 올린다.
 4. 호출 워크플로의 이미지 잡을 재실행한다.
