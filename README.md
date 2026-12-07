@@ -133,8 +133,8 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
    호출 쪽 저장소를 checkout 하지 않고 호출 쪽 훅(`pre_build`·`prepare_assets`·`post_install`·`smoke_command`)이 하나도 돌지 않는 별도 잡이다.
    그래서 훅이 도는 `test`·`release` 잡에는 App 키·토큰이 없고, 훅이 `PATH`·`GITHUB_ENV`·남은 프로세스로 키를 건드릴 수 없다.
    설치 토큰은 이 잡의 복사 단계 env 에만 있다. 소스 Release 읽기는 `github.token`(`contents: read`)이다.
-   키가 올라가는 `check-inputs`·`dist-publish`·`dist-latest` 중 앞의 둘은 일반 잡이므로, 같은 러너를 다른 작업과 재사용하지 않도록
-   일회용 러너(GitHub 호스트 러너 또는 ephemeral self-hosted)를 권장한다(`runner_dist` 로 지정, `check-inputs` 는 `runner_linux`).
+   App 키가 올라가는 잡(`check-inputs`·`dist-publish`·`dist-latest`)은 모두 `runner_dist` 에서 돈다. 같은 러너를 다른 작업과 재사용하지 않도록
+   일회용 러너(GitHub 호스트 러너 또는 ephemeral self-hosted)를 권장한다.
 3. `dist_smoke` 가 있으면 `dist-smoke` 잡(`dist-publish` 뒤, python-wheels 안에 인라인)이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고
    (`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`), 성공하면 `dist-latest` 잡이 latest 로 표시한다.
    `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).

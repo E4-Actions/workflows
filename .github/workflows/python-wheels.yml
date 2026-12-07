@@ -155,8 +155,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 배포 App 키·토큰이 올라가는 잡(check-inputs·dist-publish·dist-latest)은 모두 runner_dist 에서 돈다
   check-inputs:
-    runs-on: ${{ inputs.runner_linux }}
+    runs-on: ${{ inputs.runner_dist }}
     timeout-minutes: 5
     steps:
       - name: 입력 검증

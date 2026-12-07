@@ -78,3 +78,23 @@ def test_dist_token_only_in_publish_steps_env():
         for step in steps(jobs()[name]):
             if "DIST_GH_TOKEN:" in step:
                 assert "publish_dist.py" in step
+
+
+def test_key_jobs_all_run_on_runner_dist():
+    j = jobs()
+    keyed = [n for n, body in j.items() if "secrets.dist_app" in code(body)]
+    assert sorted(keyed) == ["check-inputs", "dist-latest", "dist-publish"]
+    for name in keyed:
+        assert "runs-on: ${{ inputs.runner_dist }}" in j[name], name
+
+
+def _smoke_step(text: str) -> str:
+    step = next(s for s in re.split(r"^      - ", text, flags=re.M)[1:] if "name: 시험 명령" in s)
+    return code(step).strip()
+
+
+def test_inline_smoke_step_matches_dist_smoke_workflow():
+    inline = _smoke_step(jobs()["dist-smoke"])
+    other = (WF.parent / "dist-smoke.yml").read_text(encoding="utf-8")
+    inline = inline.replace("inputs.release_tag", "inputs.tag").replace("inputs.dist_smoke", "inputs.command")
+    assert inline == _smoke_step(other)
