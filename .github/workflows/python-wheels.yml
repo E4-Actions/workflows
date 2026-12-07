@@ -1,6 +1,7 @@
 # Cython 확장 모듈 platform wheel(Windows·manylinux)을 빌드·시험하고 GitHub Release 에 첨부하는 재사용 워크플로
 # 판은 `ref`·`version` 입력으로만 정하고 github.ref 로 추정하지 않는다(호출 쪽이 version 잡 출력을 넘김).
 # 호출 쪽 저장소에 `scripts/` 같은 빌드 스크립트가 있어야 하며, 호출 쪽 `permissions` 가 이 워크플로의 상한이다.
+# dist_repo 를 주면 정식판 Release 를 공개 배포 저장소로 복사한다(빈 값이면 복사·dist-smoke·dist-latest 없음, 개발판은 복사 안 함).
 name: python-wheels
 
 on:
@@ -106,6 +107,22 @@ on:
         description: Release 잡(첨부 파일 준비)의 파이썬 판
         type: string
         default: '3.12'
+      dist_repo:
+        description: "공개 배포 저장소 owner/repo(예: owner/app-dist). 있으면 정식판 Release 를 그곳으로 복사. 빈 값이면 복사 없음"
+        type: string
+        default: ''
+      dist_expect:
+        description: "배포 Release 첨부 이름 패턴(줄바꿈 구분 fnmatch, SHA256SUMS 제외). 패턴마다 정확히 한 첨부, 안 맞는 첨부 없음. dist_repo 가 있으면 필수"
+        type: string
+        default: ''
+      dist_smoke:
+        description: "복사 뒤 로그인 없이 받아 보는 시험 명령(bash, Linux·Windows). 환경 변수 DIST_TAG_URL. 있으면 성공 뒤에야 latest 표시"
+        type: string
+        default: ''
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트(publish_dist.py)를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v1
       build_timeout_minutes:
         type: number
         default: 30
@@ -115,6 +132,9 @@ on:
     secrets:
       private_token:
         description: 비공개 의존을 받는 읽기 전용 토큰(선택). 훅에서 GH_TOKEN 으로 노출
+        required: false
+      dist_token:
+        description: "배포 저장소(dist_repo) 하나에만 Contents read/write 인 fine-grained PAT. dist_repo 가 있으면 필수. 복사·latest 표시 단계 env 에만 노출(훅에는 안 줌)"
         required: false
 
 # 기본은 소스 읽기만. Release 잡만 contents: write
@@ -153,6 +173,25 @@ jobs:
               ;;
             *) fail "channel 은 dev 또는 release: $CHANNEL" ;;
           esac
+
+      # 정식판 복사를 쓰면 빌드 전에 입력·토큰 문제를 잡는다(복사 단계에서 늦게 실패하면 wheel 빌드가 헛수고)
+      # `.permissions.push` 한계: 이 필드는 인증된 주체의 저장소 접근 권한을 보여 주며, fine-grained PAT 의 세부 권한
+      # (Contents 쓰기 여부)까지 반영한다고 문서로 확인하지 못했다. 그래서 확실히 잡는 것은 토큰 만료·폐기(401)와
+      # 저장소 미선택·없음(404)이고, Contents 읽기 전용 토큰을 가려내는 것은 보장하지 않는다. 마지막 확인은 복사 단계의 실제 쓰기다.
+      - name: 배포 저장소 입력·토큰 검증
+        if: inputs.channel == 'release' && inputs.dist_repo != ''
+        env:
+          DIST_REPO: ${{ inputs.dist_repo }}
+          DIST_EXPECT: ${{ inputs.dist_expect }}
+          GH_TOKEN: ${{ secrets.dist_token }}
+        run: |
+          set -eu
+          fail() { echo "입력 오류: $1" >&2; exit 1; }
+          printf '%s' "$DIST_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || fail "dist_repo 는 owner/repo: $DIST_REPO"
+          [ -n "$GH_TOKEN" ] || fail "dist_repo 가 있으면 secret dist_token 이 필요함"
+          [ -n "$(printf '%s' "$DIST_EXPECT" | tr -d '[:space:]')" ] || fail "dist_repo 가 있으면 dist_expect 가 필요함"
+          push=$(gh api "repos/$DIST_REPO" --jq .permissions.push) || fail "dist_token 으로 $DIST_REPO 를 읽지 못함(만료·폐기·저장소 미선택)"
+          [ "$push" = true ] || fail "dist_token 에 $DIST_REPO 쓰기 권한이 없음(permissions.push=$push)"
 
   build:
     name: build (${{ matrix.os }})
@@ -462,3 +501,68 @@ jobs:
             if [ -n "$f" ]; then files+=("$f"); fi
           done <<< "$ATTACH_FILES"
           gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+      # 호출자 저장소가 아니라 이 워크플로 저장소의 스크립트가 필요하다. 호출자 훅(prepare_assets 등)이 끝난 뒤에 받고,
+      # ref 는 workflows_ref(기본 v1, 호출 쪽 `@` 값과 같게)로 고정한다(prune-dev·cut-release 와 같은 규약).
+      # persist-credentials: false 로 checkout 토큰을 남기지 않는다.
+      - name: 배포 스크립트 받기
+        if: inputs.channel == 'release' && inputs.dist_repo != ''
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      # dist_token 은 이 단계 env 에만 둔다(호출자 훅 단계에는 노출 안 함). 소스 Release 읽기는 job 의 GH_TOKEN(github.token)
+      # dist_smoke 가 있으면 latest 표시를 미루고(--latest false) smoke 성공 뒤 dist-latest 잡이 표시
+      - name: 배포 저장소로 복사
+        if: inputs.channel == 'release' && inputs.dist_repo != ''
+        shell: bash
+        env:
+          DIST_GH_TOKEN: ${{ secrets.dist_token }}
+          DIST_REPO: ${{ inputs.dist_repo }}
+          DIST_EXPECT: ${{ inputs.dist_expect }}
+          DIST_SMOKE: ${{ inputs.dist_smoke }}
+        run: |
+          set -eu
+          printf '%s\n' "$DIST_EXPECT" > "$RUNNER_TEMP/dist-expect.txt"
+          latest=auto
+          if [ -n "$DIST_SMOKE" ]; then latest=false; fi
+          python3 .workflows/scripts/publish_dist.py publish --source "$GITHUB_REPOSITORY" --dist "$DIST_REPO" \
+            --tag "$TAG" --expect "$RUNNER_TEMP/dist-expect.txt" --latest "$latest" --work "$RUNNER_TEMP/dist-work"
+
+  # 공개 배포 Release 를 로그인 없이 받아 보는 시험(토큰 없음). 실패하면 latest 를 올리지 않는다.
+  # 중첩 재사용 워크플로의 `./` 는 최상위 호출자 저장소 기준이라 전체 경로로 부른다(@v1 고정, README 참고).
+  dist-smoke:
+    needs: release
+    if: inputs.channel == 'release' && inputs.dist_repo != '' && inputs.dist_smoke != ''
+    uses: E4-Actions/workflows/.github/workflows/dist-smoke.yml@v1
+    with:
+      dist_repo: ${{ inputs.dist_repo }}
+      tag: ${{ inputs.release_tag }}
+      command: ${{ inputs.dist_smoke }}
+      runner_linux: ${{ inputs.runner_linux }}
+      runner_windows: ${{ inputs.runner_windows }}
+
+  dist-latest:
+    needs: [release, dist-smoke]
+    if: inputs.channel == 'release' && inputs.dist_repo != '' && inputs.dist_smoke != ''
+    runs-on: ${{ inputs.runner_linux }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      # 가장 높은 정식판일 때만 latest 로 표시(아니면 아무것도 안 하고 성공). dist_token 은 이 단계 env 에만
+      - name: latest 표시
+        shell: bash
+        env:
+          DIST_GH_TOKEN: ${{ secrets.dist_token }}
+          DIST_REPO: ${{ inputs.dist_repo }}
+          TAG: ${{ inputs.release_tag }}
+        run: python3 .workflows/scripts/publish_dist.py mark-latest --dist "$DIST_REPO" --tag "$TAG"

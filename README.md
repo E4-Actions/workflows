@@ -19,7 +19,8 @@
 | 경로 | 역할 |
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
-| `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부 |
+| `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
+| `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows, 단독 실행 가능) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
 | `.github/workflows/prune-dev.yml` | 개발판 Release·태그·이미지 판을 최근 `keep` 개만 남기고 정리 |
 | `.github/workflows/cut-release.yml` | 수동 실행 입구: 정식 태그 생성 |
@@ -27,6 +28,9 @@
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
+| `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`)·latest 표시(`mark-latest`) |
+| `scripts/create_dist_repo.py` | 공개 배포 저장소 `<이름>-dist` 생성 |
+| `templates/dist/` | 배포 저장소 첫 커밋용 README·LICENSE 템플릿 |
 | `tests/` | 위 스크립트의 pytest |
 
 ## actions/version
@@ -73,10 +77,92 @@
 | `runner_linux`·`runner_windows` | | `ubuntu-latest`·`windows-latest` | 러너 라벨 |
 | `linux_container`·`linux_python_dir`·`linux_platform_tag` | | manylinux_2_28 | Linux 빌드 컨테이너 |
 | `release_python_version` | | `3.12` | Release 잡 파이썬 |
+| `dist_repo` | | 빈 값 | 공개 배포 저장소 `owner/repo`. 있으면 정식판 Release 를 그곳으로 복사(빈 값이면 아래 배포 기능 전부 꺼짐) |
+| `dist_expect` | `dist_repo` 가 있으면 | 빈 값 | 배포 첨부 이름 패턴(줄바꿈 구분 fnmatch, `SHA256SUMS` 제외) |
+| `dist_smoke` | | 빈 값 | 복사 뒤 로그인 없이 받아 보는 시험 명령(bash). 환경 변수 `DIST_TAG_URL` |
+| `workflows_ref` | | `v1` | `publish_dist.py` 를 받을 이 저장소 ref(호출 쪽 `@` 값과 같게) |
 | `build_timeout_minutes`·`test_timeout_minutes` | | 30·25 | 잡 제한 시간 |
 
-secret: `private_token`(선택) → 훅의 `GH_TOKEN`. 훅 환경 변수: `VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`(시험 잡), `RELEASE_TAG`·`WHEELS_DIR`·`ASSET_DIR`(Release 잡).
+secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_token`(`dist_repo` 가 있으면 필수) → 배포 저장소 쓰기용 토큰, 아래 "공개 배포" 참고. 훅 환경 변수: `VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`(시험 잡), `RELEASE_TAG`·`WHEELS_DIR`·`ASSET_DIR`(Release 잡).
 출력은 없다(산출물은 Release 첨부와 `wheels-<OS>` artifact). Release 잡은 `contents: write` 를 쓰므로 호출 쪽에서 허용해야 한다.
+
+## 공개 배포(`dist_repo`)
+
+규칙: 프로그램 `X` 의 공개 배포는 `X-dist` 저장소다. 소스 저장소는 비공개이고, 설치하는 사람은 로그인 없이
+`https://github.com/<owner>/X-dist/releases/...` 에서 받는다. 개발판은 복사하지 않고 정식판(`vX.Y.Z`)만 복사한다.
+
+쓰는 법: 호출 쪽 `python-wheels` 에 `dist_repo`(예 `owner/X-dist`)·`dist_expect`·secret `dist_token`(= 호출 쪽 secret `DIST_TOKEN`)을 준다.
+`DIST_TOKEN` 은 대상 `*-dist` 저장소 하나에만 Contents read/write 를 준 fine-grained PAT 로 한다.
+
+```yaml
+  wheels:
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    with:
+      # ... 기존 입력 ...
+      dist_repo: owner/X-dist
+      dist_expect: |
+        X-*-manylinux*.whl
+        X-*-win_amd64.whl
+        install.sh
+        install.ps1
+      dist_smoke: curl -fsSL "$DIST_TAG_URL/SHA256SUMS" -o /dev/null
+    secrets:
+      dist_token: ${{ secrets.DIST_TOKEN }}
+```
+
+동작(정식판이고 `dist_repo` 가 있을 때만):
+
+1. `check-inputs`: `dist_token`·`dist_expect` 가 비면 빌드 전에 실패. `gh api repos/<dist_repo> --jq .permissions.push` 가 `true` 인지도 본다.
+   이 검사는 토큰 만료·폐기와 저장소 미선택은 확실히 잡지만, fine-grained PAT 의 Contents 권한까지 반영하는지는 문서로 확인하지 못했다. 마지막 확인은 복사 단계의 실제 쓰기다.
+2. `release` 잡 끝: 소스 Release 첨부를 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다(`publish_dist.py publish`).
+   `dist_token` 은 이 단계 env 에만 있고 `prepare_assets` 등 호출 쪽 훅에는 노출되지 않는다.
+3. `dist_smoke` 가 있으면 `dist-smoke` 잡이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고(`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`),
+   성공하면 `dist-latest` 잡이 latest 로 표시한다. `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).
+4. latest 는 그 태그가 배포 저장소 정식판 중 가장 높을 때만 붙는다. 지난 판을 다시 복사해도 최신 표시가 되돌아가지 않는다.
+
+`dist-smoke` 는 `E4-Actions/workflows/.github/workflows/dist-smoke.yml@v1` 로 부른다(중첩 재사용 워크플로의 `./` 는 최상위 호출자 저장소 기준으로 풀리므로 전체 경로).
+그래서 이 부분만 `workflows_ref` 와 무관하게 `v1` 에 고정이다. 같은 파일을 Actions 탭에서 `workflow_dispatch` 로 단독 실행해
+공개 배포 Release 로 시험 배선을 미리 확인할 수 있다(입력 `dist_repo`·`tag`·`command`).
+
+### 복구
+
+복사나 smoke 가 실패하면 재사용 워크플로 호출 전체가 실패해, 호출 쪽의 이미지 잡(`needs` 에 이 호출이 있는 것)은 건너뛴다.
+
+1. 원인을 고친다(토큰 만료, 첨부 패턴 불일치 등).
+2. 실패한 잡을 재실행한다(`release` 의 복사 단계는 `--clobber` 라 다시 돌려도 안전하다). 또는 로컬에서 같은 명령을 직접 실행한다.
+   ```bash
+   DIST_GH_TOKEN=<dist_token> uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag vX.Y.Z --expect expect.txt
+   ```
+3. `dist_smoke` 를 쓰는 경우 로컬로 복사했다면 `publish_dist.py mark-latest --dist owner/X-dist --tag vX.Y.Z` 로 latest 를 올린다.
+4. 호출 워크플로의 이미지 잡을 재실행한다.
+
+### scripts/publish_dist.py
+
+표준 라이브러리 + `gh` CLI. 소스 쪽 호출은 `GH_TOKEN`(또는 `gh` 로그인), 배포 저장소 쪽은 `DIST_GH_TOKEN`(없으면 `GH_TOKEN`)을 쓴다.
+결과는 stdout 한 줄 JSON, 종료 코드 0 성공·1 실패·2 사용법 오류.
+
+```bash
+# 복사(지난 판 backfill 도 같은 명령). --expect 는 패턴 파일 또는 패턴, 여러 번 가능
+uv run --script scripts/publish_dist.py publish --source owner/X --dist owner/X-dist --tag v1.2.3 \
+  --expect expect.txt [--latest auto|false] [--work <폴더>]
+# 가장 높은 정식판일 때만 latest 로 표시(아니면 아무것도 안 하고 성공)
+uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1.2.3
+```
+
+- 정식판 태그(`vX.Y.Z`)만 받는다. 새 Release 는 draft 로 만들고 첨부를 모두 올린 뒤 공개한다. 이미 있으면 `--clobber` 로 덮어쓴다. `SHA256SUMS` 는 항상 마지막에 올린다.
+- `SHA256SUMS` 는 `sha256sum` 출력과 같은 형식(`<해시64>  <파일명>`)이다. 읽을 때는 파일명 앞 `*` 도 허용한다(예시: `tests/data/SHA256SUMS.example`).
+- Release 제목·노트는 고정 문구뿐이다(소스 노트·`--generate-notes` 는 비공개 커밋 제목이 샐 수 있어 쓰지 않음). 태그는 배포 저장소 기본 브랜치 기준이다.
+- 올린 뒤 첨부 이름이 expect 패턴(패턴마다 정확히 하나, 안 맞는 첨부 없음)과 `SHA256SUMS` 에 정확히 맞고 줄 수가 첨부 수 − 1 인지 검사한다. 다르면 종료 코드 1.
+- `--latest auto`(기본)는 가장 높은 정식판일 때만 latest, `false` 는 항상 latest 아님.
+
+### scripts/create_dist_repo.py
+
+```bash
+uv run --script scripts/create_dist_repo.py --owner <owner> --name X [--visibility public|private] [--library] [--dry-run]
+```
+
+`<owner>/X-dist` 를 만들고(이미 있으면 건너뜀) `templates/dist/` 의 README·LICENSE 로 첫 커밋을 올리며 Issues·Wiki·Projects 를 끈다.
+`--library` 는 설치 스크립트가 없는 라이브러리용(README 에 설치 절 대신 wheel·`SHA256SUMS` 받기 안내). `--dry-run` 은 `gh` 를 부르지 않고 계획만 출력한다.
 
 ## docker-image
 

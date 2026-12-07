@@ -1,0 +1,86 @@
+# 공개 배포 저장소의 Release 를 로그인 없이 받아 설치 시험하는 재사용 워크플로(Linux·Windows 러너)
+# 토큰을 전혀 주지 않는다(GH_TOKEN 없음). 비공개 소스 저장소 권한 없이 받아지는지 보려는 것이다.
+# workflow_dispatch 로 단독 실행할 수 있다(공개된 배포 Release 로 배선 확인).
+# python-wheels 가 `E4-Actions/workflows/.github/workflows/dist-smoke.yml@v1` 로 부른다. 중첩 호출에서 `./` 상대 경로는
+# 최상위 호출자 저장소 기준으로 풀려 이 저장소 파일을 못 찾으므로 전체 경로로 부른다(그래서 `@v1` 고정).
+name: dist-smoke
+
+on:
+  workflow_call:
+    inputs:
+      dist_repo:
+        description: 배포 저장소 owner/repo
+        type: string
+        required: true
+      tag:
+        description: 시험할 정식판 태그 vX.Y.Z
+        type: string
+        required: true
+      command:
+        description: "시험 명령(bash). 환경 변수 DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>"
+        type: string
+        required: true
+      runner_linux:
+        description: Linux 러너 라벨
+        type: string
+        default: ubuntu-latest
+      runner_windows:
+        description: Windows 러너 라벨
+        type: string
+        default: windows-latest
+  workflow_dispatch:
+    inputs:
+      dist_repo:
+        description: 배포 저장소 owner/repo
+        type: string
+        required: true
+      tag:
+        description: 시험할 정식판 태그 vX.Y.Z
+        type: string
+        required: true
+      command:
+        description: "시험 명령(bash). 예: curl -fsSL \"$DIST_TAG_URL/SHA256SUMS\""
+        type: string
+        required: true
+      runner_linux:
+        description: Linux 러너 라벨
+        type: string
+        default: ubuntu-latest
+      runner_windows:
+        description: Windows 러너 라벨
+        type: string
+        default: windows-latest
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ${{ inputs.runner_linux }}
+          - os: windows
+            runner: ${{ inputs.runner_windows }}
+    steps:
+      - name: 입력 검증
+        shell: bash
+        env:
+          DIST_REPO: ${{ inputs.dist_repo }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          printf '%s' "$DIST_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || { echo "dist_repo 형식 오류: $DIST_REPO" >&2; exit 1; }
+          printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "tag 는 vX.Y.Z: $TAG" >&2; exit 1; }
+
+      # GH_TOKEN·GITHUB_TOKEN 을 환경에 넣지 않는다
+      - name: 시험 명령
+        shell: bash
+        env:
+          DIST_TAG_URL: https://github.com/${{ inputs.dist_repo }}/releases/download/${{ inputs.tag }}
+          HOOK: ${{ inputs.command }}
+        run: bash -c "$HOOK"
