@@ -9,6 +9,7 @@
 - `publish`: 소스 Release 첨부를 모두 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다.
   draft 로 만들고 첨부를 올린 뒤 공개한다. `SHA256SUMS` 는 항상 마지막에 올린다. 올린 뒤 첨부 목록을 스스로 검사한다.
   이미 Release 가 있으면 `gh release upload --clobber` 로 덮어쓴다(재실행·지난 판 복사 모두 같은 명령).
+  첨부 검사는 공개(·latest 변경) 전에 한다. 검사에 실패하면 draft 는 draft 로, 공개된 Release 는 latest 표시를 건드리지 않고 남긴다.
 - `mark-latest`: 그 태그가 배포 저장소 정식판 중 가장 높을 때만 latest 로 표시한다(아니면 아무것도 안 하고 성공).
 
 토큰: 소스 쪽 `gh` 호출은 환경 변수 `GH_TOKEN`(또는 `gh` 로그인), 배포 저장소 쪽 호출은 `DIST_GH_TOKEN`(없으면 `GH_TOKEN`)을 쓴다.
@@ -146,7 +147,7 @@ def release_notes(dist: str, tag: str, names: list[str]) -> str:
             "if ($?) { powershell -ExecutionPolicy Bypass -File $env:TEMP\\install.ps1 }"
         )
         lines += ["Windows (PowerShell):", "", "```", ps, "```", ""]
-    lines.append(f"무결성: `{SUMS_NAME}` 의 해시(`sha256sum -c {SUMS_NAME}`).")
+    lines.append(f"무결성: `{SUMS_NAME}` 의 해시(`sha256sum -c {SUMS_NAME} --ignore-missing`).")
     return "\n".join(lines) + "\n"
 
 
@@ -172,7 +173,13 @@ def publish(args: argparse.Namespace) -> dict:
     sums_text = format_sums(files)
     sums_path.write_text(sums_text, encoding="utf-8", newline="\n")
 
-    exists = gh(["release", "view", args.tag, "-R", args.dist], dist=True, check=False).returncode == 0
+    probe = gh(["release", "view", args.tag, "-R", args.dist], dist=True, check=False)
+    if probe.returncode == 0:
+        exists = True
+    elif "release not found" in probe.stderr.lower():
+        exists = False
+    else:  # 404 가 아닌 실패(인증·네트워크)는 새로 만들지 않고 멈춘다
+        raise DistError(f"gh release view 실패: {probe.stderr.strip()}")
     if not exists:
         gh(
             ["release", "create", args.tag, "-R", args.dist, "--draft", "--title", args.tag,
@@ -183,20 +190,28 @@ def publish(args: argparse.Namespace) -> dict:
     # SHA256SUMS 는 마지막: 재빌드된 wheel 과 옛 SHA256SUMS 가 어긋나는 순간을 줄인다
     gh(["release", "upload", args.tag, str(sums_path), "-R", args.dist, "--clobber"], dist=True)
 
+    # 공개·latest 변경 전에 첨부를 검사한다(실패하면 draft 는 draft 로, 공개본은 latest 를 건드리지 않음)
+    sizes = {p.name: p.stat().st_size for p in [*files, sums_path]}
+    verify(args.dist, args.tag, patterns, sums_text, sizes)
+
     latest = args.latest == "auto" and is_highest(args.tag, dist_release_tags(args.dist))
     gh(["release", "edit", args.tag, "-R", args.dist, "--draft=false", f"--latest={'true' if latest else 'false'}"], dist=True)
 
-    verify(args.dist, args.tag, patterns, sums_text)
+    info = json.loads(gh(["release", "view", args.tag, "-R", args.dist, "--json", "isDraft"], dist=True).stdout)
+    if info.get("isDraft"):
+        raise DistError("Release 가 아직 draft")
     return {"ok": True, "tag": args.tag, "dist": args.dist, "assets": len(files) + 1, "latest": latest}
 
 
-def verify(dist: str, tag: str, patterns: list[str], sums_text: str) -> None:
-    """올린 Release 검사: 공개 상태, 첨부 = expect 패턴 + SHA256SUMS, SHA256SUMS 줄 수 = 첨부 수 - 1."""
-    info = json.loads(gh(["release", "view", tag, "-R", dist, "--json", "assets,isDraft"], dist=True).stdout)
+def verify(dist: str, tag: str, patterns: list[str], sums_text: str, sizes: dict[str, int]) -> None:
+    """올린 첨부 검사: 첨부 = expect 패턴 + SHA256SUMS, SHA256SUMS 줄 수 = 첨부 수 - 1, 첨부 크기 = 로컬 크기."""
+    info = json.loads(gh(["release", "view", tag, "-R", dist, "--json", "assets"], dist=True).stdout)
     names = [a["name"] for a in info["assets"]]
     errors = []
-    if info.get("isDraft"):
-        errors.append("Release 가 아직 draft")
+    for asset in info["assets"]:
+        want = sizes.get(asset["name"])
+        if want is not None and asset.get("size") != want:
+            errors.append(f"{asset['name']} 크기 {asset.get('size')} (로컬 {want})")
     if names.count(SUMS_NAME) != 1:
         errors.append(f"{SUMS_NAME} 첨부 {names.count(SUMS_NAME)}개(기대 1개)")
     wheels = [n for n in names if n != SUMS_NAME]

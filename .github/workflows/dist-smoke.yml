@@ -1,8 +1,8 @@
 # 공개 배포 저장소의 Release 를 로그인 없이 받아 설치 시험하는 재사용 워크플로(Linux·Windows 러너)
 # 토큰을 전혀 주지 않는다(GH_TOKEN 없음). 비공개 소스 저장소 권한 없이 받아지는지 보려는 것이다.
 # workflow_dispatch 로 단독 실행할 수 있다(공개된 배포 Release 로 배선 확인).
-# python-wheels 가 `E4-Actions/workflows/.github/workflows/dist-smoke.yml@v1` 로 부른다. 중첩 호출에서 `./` 상대 경로는
-# 최상위 호출자 저장소 기준으로 풀려 이 저장소 파일을 못 찾으므로 전체 경로로 부른다(그래서 `@v1` 고정).
+# python-wheels 는 이 파일을 부르지 않고 같은 단계를 자기 안의 `dist-smoke` 잡으로 인라인한다(중첩 호출은 `@v1` 고정이라 판이 어긋남).
+# 이 파일은 단독 시험·다른 호출자용이다. python-wheels.yml 의 dist-smoke 잡과 단계(입력 검증 제외)를 같게 유지한다.
 name: dist-smoke
 
 on:

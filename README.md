@@ -20,7 +20,7 @@
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
 | `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
-| `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows, 단독 실행 가능) |
+| `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
 | `.github/workflows/prune-dev.yml` | 개발판 Release·태그·이미지 판을 최근 `keep` 개만 남기고 정리 |
 | `.github/workflows/cut-release.yml` | 수동 실행 입구: 정식 태그 생성 |
@@ -80,6 +80,7 @@
 | `dist_repo` | | 빈 값 | 공개 배포 저장소 `owner/repo`. 있으면 정식판 Release 를 그곳으로 복사(빈 값이면 아래 배포 기능 전부 꺼짐) |
 | `dist_expect` | `dist_repo` 가 있으면 | 빈 값 | 배포 첨부 이름 패턴(줄바꿈 구분 fnmatch, `SHA256SUMS` 제외) |
 | `dist_smoke` | | 빈 값 | 복사 뒤 로그인 없이 받아 보는 시험 명령(bash). 환경 변수 `DIST_TAG_URL` |
+| `runner_dist` | | `ubuntu-latest` | 배포 복사·latest 표시 잡 러너. App 키가 올라가므로 일회용 러너(GitHub 호스트 또는 ephemeral self-hosted) 권장 |
 | `workflows_ref` | | `v1` | `publish_dist.py` 를 받을 이 저장소 ref(호출 쪽 `@` 값과 같게) |
 | `build_timeout_minutes`·`test_timeout_minutes` | | 30·25 | 잡 제한 시간 |
 
@@ -116,7 +117,9 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
         X-*-win_amd64.whl
         install.sh
         install.ps1
-      dist_smoke: curl -fsSL "$DIST_TAG_URL/SHA256SUMS" -o /dev/null
+      dist_smoke: |
+        curl -fsSL "$DIST_TAG_URL/install.sh" -o install.sh
+        bash install.sh
     secrets:
       dist_app_id: ${{ secrets.DIST_APP_ID }}
       dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
@@ -126,15 +129,32 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
 
 1. `check-inputs`: 두 secret 이나 `dist_expect` 가 비면 빌드 전에 실패. 이어서 설치 토큰을 발급해 본다(저장소 하나·`contents: write`).
    App 이 그 저장소에 설치되지 않았거나 Contents 쓰기 권한이 없거나 키가 폐기됐으면 발급이 실패한다. 발급된 토큰으로 `gh api repos/<dist_repo>` 가 되는지도 본다.
-2. `release` 잡 끝: 소스 Release 첨부를 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다(`publish_dist.py publish`).
-   설치 토큰은 호출자 훅이 끝난 뒤 발급해 이 단계 env 에만 있고 `prepare_assets` 등 호출 쪽 훅에는 노출되지 않는다.
-3. `dist_smoke` 가 있으면 `dist-smoke` 잡이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고(`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`),
-   성공하면 `dist-latest` 잡이 latest 로 표시한다. `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).
+2. `dist-publish` 잡(`release` 뒤, `runner_dist`): 소스 Release 첨부를 받아 `SHA256SUMS` 를 만들고 배포 저장소에 같은 태그 Release 로 올린다(`publish_dist.py publish`).
+   호출 쪽 저장소를 checkout 하지 않고 호출 쪽 훅(`pre_build`·`prepare_assets`·`post_install`·`smoke_command`)이 하나도 돌지 않는 별도 잡이다.
+   그래서 훅이 도는 `test`·`release` 잡에는 App 키·토큰이 없고, 훅이 `PATH`·`GITHUB_ENV`·남은 프로세스로 키를 건드릴 수 없다.
+   설치 토큰은 이 잡의 복사 단계 env 에만 있다. 소스 Release 읽기는 `github.token`(`contents: read`)이다.
+   키가 올라가는 `check-inputs`·`dist-publish`·`dist-latest` 중 앞의 둘은 일반 잡이므로, 같은 러너를 다른 작업과 재사용하지 않도록
+   일회용 러너(GitHub 호스트 러너 또는 ephemeral self-hosted)를 권장한다(`runner_dist` 로 지정, `check-inputs` 는 `runner_linux`).
+3. `dist_smoke` 가 있으면 `dist-smoke` 잡(`dist-publish` 뒤, python-wheels 안에 인라인)이 Linux·Windows 러너에서 토큰 없이 명령을 실행하고
+   (`DIST_TAG_URL=https://github.com/<dist_repo>/releases/download/<tag>`), 성공하면 `dist-latest` 잡이 latest 로 표시한다.
+   `dist_smoke` 가 없으면 복사 단계가 바로 latest 를 정한다(`auto`).
 4. latest 는 그 태그가 배포 저장소 정식판 중 가장 높을 때만 붙는다. 지난 판을 다시 복사해도 최신 표시가 되돌아가지 않는다.
 
-`dist-smoke` 는 `E4-Actions/workflows/.github/workflows/dist-smoke.yml@v1` 로 부른다(중첩 재사용 워크플로의 `./` 는 최상위 호출자 저장소 기준으로 풀리므로 전체 경로).
-그래서 이 부분만 `workflows_ref` 와 무관하게 `v1` 에 고정이다. 같은 파일을 Actions 탭에서 `workflow_dispatch` 로 단독 실행해
-공개 배포 Release 로 시험 배선을 미리 확인할 수 있다(입력 `dist_repo`·`tag`·`command`).
+`dist_smoke` 요건: 첨부된 설치 스크립트는 배포 저장소 주소(`$DIST_TAG_URL/...`)에서 받아야 한다. 비공개 소스 저장소 이름이나 `gh`·토큰을 쓰면
+로그인 없는 사용자 환경과 달라 시험의 의미가 없다. 예(`install.sh` 를 받아 실제 설치까지 실행):
+
+```yaml
+      dist_smoke: |
+        curl -fsSL "$DIST_TAG_URL/install.sh" -o install.sh
+        bash install.sh
+```
+
+`dist-smoke.yml` 은 같은 단계를 단독 `workflow_dispatch`(입력 `dist_repo`·`tag`·`command`)로 돌려, 공개된 배포 Release 로 시험 배선을 미리 확인하는 용도다.
+python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호출은 `@v1` 고정이라 판이 어긋나서 python-wheels 는 인라인으로 둔다).
+
+### 배포 순서
+
+이 기능을 호출 쪽이 쓰려면 이 저장소에서 병합 → `vX.Y.Z` 주석 태그 → 이동 태그 `v1` 이동 순으로 낸 뒤, 호출 쪽이 `@v1` 로 `dist_repo` 등을 준다.
 
 ### 복구
 
@@ -164,7 +184,7 @@ uv run --script scripts/publish_dist.py mark-latest --dist owner/X-dist --tag v1
 - 정식판 태그(`vX.Y.Z`)만 받는다. 새 Release 는 draft 로 만들고 첨부를 모두 올린 뒤 공개한다. 이미 있으면 `--clobber` 로 덮어쓴다. `SHA256SUMS` 는 항상 마지막에 올린다.
 - `SHA256SUMS` 는 `sha256sum` 출력과 같은 형식(`<해시64>  <파일명>`)이다. 읽을 때는 파일명 앞 `*` 도 허용한다(예시: `tests/data/SHA256SUMS.example`).
 - Release 제목·노트는 고정 문구뿐이다(소스 노트·`--generate-notes` 는 비공개 커밋 제목이 샐 수 있어 쓰지 않음). 태그는 배포 저장소 기본 브랜치 기준이다.
-- 올린 뒤 첨부 이름이 expect 패턴(패턴마다 정확히 하나, 안 맞는 첨부 없음)과 `SHA256SUMS` 에 정확히 맞고 줄 수가 첨부 수 − 1 인지 검사한다. 다르면 종료 코드 1.
+- 첨부를 올린 뒤 공개(·latest 변경) 전에 검사한다. 첨부 이름이 expect 패턴(패턴마다 정확히 하나, 안 맞는 첨부 없음)과 `SHA256SUMS` 에 정확히 맞고, 줄 수가 첨부 수 − 1 이며, 첨부 크기가 로컬과 같은지 본다. 다르면 종료 코드 1 이고 draft 는 draft 로, 공개본은 latest 를 건드리지 않고 남는다.
 - `--latest auto`(기본)는 가장 높은 정식판일 때만 latest, `false` 는 항상 latest 아님.
 
 ### scripts/create_dist_repo.py

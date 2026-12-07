@@ -29,7 +29,9 @@ class FakeGh:
         self.exists = exists
         self.source_assets = list(source_assets)
         self.dist_assets = dist_assets  # None 이면 업로드한 것을 그대로 반영
-        self.uploaded: list[str] = []
+        self.uploaded: dict[str, int] = {}
+        self.view_stderr = "release not found"
+        self.size_delta = 0
         self.draft = True
 
     def __call__(self, cmd, **kwargs):
@@ -43,12 +45,15 @@ class FakeGh:
                 (dest / name).write_bytes(name.encode())
         elif args[:2] == ["release", "view"] and "--json" not in args:
             rc = 0 if self.exists else 1
+            if rc:
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=self.view_stderr)
         elif args[:2] == ["release", "view"]:
-            names = self.dist_assets if self.dist_assets is not None else self.uploaded
-            out = json.dumps({"isDraft": self.draft, "assets": [{"name": n} for n in names]})
+            names = self.dist_assets if self.dist_assets is not None else list(self.uploaded)
+            assets = [{"name": n, "size": self.uploaded.get(n, 1) + self.size_delta} for n in names]
+            out = json.dumps({"isDraft": self.draft, "assets": assets})
         elif args[:2] == ["release", "upload"]:
             files = [a for a in args[3:] if not a.startswith("-") and a != args[args.index("-R") + 1]]
-            self.uploaded += [Path(f).name for f in files if Path(f).name not in self.uploaded]
+            self.uploaded.update({Path(f).name: Path(f).stat().st_size for f in files})
         elif args[:2] == ["release", "edit"]:
             if "--draft=false" in args:
                 self.draft = False
@@ -182,7 +187,7 @@ def test_notes_are_fixed_text_without_source_notes(tmp_path, gh, capsys):
     create = gh.find("release", "create")[0]
     notes = create[create.index("--notes") + 1]
     assert "releases/download/v1.0.0/install.sh" in notes and "install.ps1" in notes
-    assert "SHA256SUMS" in notes
+    assert "sha256sum -c SHA256SUMS --ignore-missing" in notes
 
 
 def test_existing_release_uses_clobber_and_skips_create(tmp_path, gh, capsys):
@@ -280,3 +285,41 @@ def test_mark_latest_noop_when_higher_exists(gh, capsys):
 def test_mark_latest_fails_when_release_missing(gh, capsys):
     gh.dist_tags = ["v1.0.0"]
     assert publish_dist.main(["mark-latest", "--dist", "o/app-dist", "--tag", "v1.1.0"]) == 1
+
+
+# --- 재실행·실패 처리 ---
+
+def test_failed_check_leaves_draft_then_rerun_reuses_it(tmp_path, gh, capsys):
+    gh.dist_assets = [WHEEL_L, "SHA256SUMS"]
+    code, _ = run_publish(tmp_path, capsys)
+    assert code == 1
+    assert gh.find("release", "edit") == []  # 검사 실패 → 공개·latest 변경 없음
+    assert gh.draft is True
+    gh.dist_assets = None
+    gh.exists = True  # draft 가 남아 있어 view 가 성공
+    code, out = run_publish(tmp_path, capsys)
+    assert code == 0 and gh.draft is False
+    assert len(gh.find("release", "create")) == 1  # 재실행은 create 안 함
+
+
+def test_public_release_rerun_with_failed_check_keeps_latest(tmp_path, gh, capsys):
+    gh.exists = True
+    gh.draft = False
+    gh.dist_assets = [WHEEL_L, WHEEL_W, "stray.txt", "SHA256SUMS"]
+    code, _ = run_publish(tmp_path, capsys)
+    assert code == 1
+    assert gh.find("release", "edit") == []
+
+
+def test_view_failure_other_than_not_found_does_not_create(tmp_path, gh, capsys):
+    gh.view_stderr = "HTTP 502: Bad Gateway"
+    code, out = run_publish(tmp_path, capsys)
+    assert code == 1 and "502" in out["error"]
+    assert gh.find("release", "create") == [] and gh.find("release", "upload") == []
+
+
+def test_size_mismatch_fails(tmp_path, gh, capsys):
+    gh.size_delta = 1
+    code, out = run_publish(tmp_path, capsys)
+    assert code == 1 and "크기" in out["error"]
+    assert gh.find("release", "edit") == []
