@@ -1,0 +1,227 @@
+# 컨테이너 이미지를 빌드·검증하고 레지스트리에 올리는 재사용 워크플로
+# 태그: dev 는 `<label>`·`edge`, release 는 `v<version>`·`sha-<7자리>`. `latest` 는 두지 않는다.
+# 판은 `ref`·`version`·`label` 입력으로만 정하고 github.ref 로 추정하지 않는다.
+# 호출 쪽 `permissions` 가 상한이므로 호출 잡에 `packages: write` 가 있어야 한다.
+name: docker-image
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 빌드할 고정 커밋 sha(40자)
+        type: string
+        required: true
+      version:
+        description: 파이썬 판(PEP 440). Dockerfile 에 build-arg VERSION 으로 넘김
+        type: string
+        required: true
+      label:
+        description: 공통 표기(X.Y.Z.devN-g<sha7>). dev 이미지 태그
+        type: string
+        required: true
+      channel:
+        description: dev 또는 release
+        type: string
+        required: true
+      image:
+        description: 레지스트리 포함 이미지 이름(소문자, 예 <레지스트리>/<조직>/<이름>)
+        type: string
+        required: true
+      registry:
+        description: 로그인할 레지스트리 주소
+        type: string
+        default: ghcr.io
+      context:
+        description: 빌드 컨텍스트 경로
+        type: string
+        default: .
+      target:
+        description: 이미지로 올릴 Dockerfile 단계
+        type: string
+        default: runtime
+      test_target:
+        description: push 전에 빌드로 시험할 단계(빈 값이면 생략)
+        type: string
+        default: ''
+      build_args:
+        description: 추가 build-arg(줄바꿈 구분 KEY=VALUE). VERSION 은 자동
+        type: string
+        default: ''
+      build_secret_id:
+        description: BuildKit secret 이름(secret build_secret 값을 이 이름으로 넘김)
+        type: string
+        default: gh_token
+      verify_command:
+        description: "push 전 이미지 검증 명령(bash). 환경 변수 IMAGE_TAG(첫 태그)·IMAGE_TAGS(전체, 줄바꿈 구분) 제공. 실패하면 push 하지 않음"
+        type: string
+        default: ''
+      runner:
+        description: 러너 라벨
+        type: string
+        default: ubuntu-latest
+      timeout_minutes:
+        type: number
+        default: 60
+    secrets:
+      build_secret:
+        description: Dockerfile 의 RUN 에만 BuildKit secret 으로 노출할 값(선택, 예 비공개 의존 읽기 토큰)
+        required: false
+      registry_token:
+        description: 레지스트리 로그인 토큰(기본 GITHUB_TOKEN)
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-image-${{ inputs.channel }}-${{ inputs.label }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - name: 입력 검증
+        env:
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ inputs.version }}
+          LABEL: ${{ inputs.label }}
+          CHANNEL: ${{ inputs.channel }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -eu
+          fail() { echo "입력 오류: $1" >&2; exit 1; }
+          printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || fail "ref 는 40자 커밋 sha 여야 함: $REF"
+          [ "$IMAGE" = "$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')" ] || fail "image 는 소문자여야 함: $IMAGE"
+          case "$CHANNEL" in
+            dev)
+              printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$' || fail "dev 의 version 은 X.Y.Z.devN: $VERSION"
+              printf '%s' "$LABEL" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+-g[0-9a-f]+$' || fail "label 은 X.Y.Z.devN-g<sha>: $LABEL"
+              [ "${LABEL%%-g*}" = "$VERSION" ] || fail "label($LABEL)과 version($VERSION) 불일치"
+              ;;
+            release)
+              printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "release 의 version 은 X.Y.Z: $VERSION"
+              ;;
+            *) fail "channel 은 dev 또는 release: $CHANNEL" ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - id: short
+        run: echo "sha7=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.registry_token || github.token }}
+
+      - id: tags
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          LABEL: ${{ inputs.label }}
+          VERSION: ${{ inputs.version }}
+          SHA7: ${{ steps.short.outputs.sha7 }}
+        run: |
+          set -eu
+          {
+            echo 'list<<EOF'
+            if [ "$CHANNEL" = dev ]; then
+              echo "type=raw,value=$LABEL"
+              echo "type=raw,value=edge"
+            else
+              echo "type=raw,value=v$VERSION"
+              echo "type=raw,value=sha-$SHA7"
+            fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ inputs.image }}
+          flavor: |
+            latest=false
+          tags: ${{ steps.tags.outputs.list }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.ref }}
+            org.opencontainers.image.version=${{ inputs.version }}
+
+      # push 전에 로컬에 빌드(load)해 검증한다
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          target: ${{ inputs.target }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          build-args: |
+            VERSION=${{ inputs.version }}
+            ${{ inputs.build_args }}
+          secrets: |
+            ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 태그 개수·비 root 실행 확인
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          n=$(printf '%s\n' "$TAGS" | grep -c .)
+          [ "$n" -eq 2 ] || { echo "태그가 2개가 아님: $TAGS" >&2; exit 1; }
+          if printf '%s\n' "$TAGS" | grep -q ':latest$'; then echo "latest 태그는 두지 않음: $TAGS" >&2; exit 1; fi
+          first=$(printf '%s\n' "$TAGS" | head -n1)
+          uid=$(docker run --rm --entrypoint id "$first" -u)
+          echo "실행 UID=$uid"
+          [ "$uid" != "0" ]
+
+      - name: 이미지 검증(verify_command)
+        if: inputs.verify_command != ''
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          HOOK: ${{ inputs.verify_command }}
+        run: |
+          set -eu
+          export IMAGE_TAGS="$TAGS"
+          IMAGE_TAG=$(printf '%s\n' "$TAGS" | head -n1)
+          export IMAGE_TAG
+          bash -c "$HOOK"
+
+      - name: 시험 단계 빌드(test_target)
+        if: inputs.test_target != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          target: ${{ inputs.test_target }}
+          platforms: linux/amd64
+          load: false
+          push: false
+          provenance: false
+          build-args: |
+            VERSION=${{ inputs.version }}
+            ${{ inputs.build_args }}
+          secrets: |
+            ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
+          cache-from: type=gha
+
+      - name: 태그 push
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          printf '%s\n' "$TAGS" | while read -r t; do
+            # 빈 줄(끝 줄바꿈)에서 `[ ] &&` 가 1 을 돌려 단계가 실패하지 않게 if 로 쓴다
+            if [ -n "$t" ]; then docker push "$t"; fi
+          done

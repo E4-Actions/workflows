@@ -1,0 +1,59 @@
+# 자체 CI: 테스트, actionlint, PR 제목 검사, 판 계산 composite action 실행 확인
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # 실측 전 어림: uv·pytest 설치 포함 수 분
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --with pytest pytest tests -q
+
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx --from actionlint-py actionlint
+
+  version-action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        uses: ./actions/version
+      - name: 출력 확인
+        env:
+          NEXT: ${{ steps.v.outputs.next }}
+          PYTHON: ${{ steps.v.outputs.python }}
+          LABEL: ${{ steps.v.outputs.label }}
+          SHA: ${{ steps.v.outputs.sha }}
+        run: |
+          set -eu
+          echo "next=$NEXT python=$PYTHON label=$LABEL sha=$SHA"
+          printf '%s' "$NEXT" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+          printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'
+          case "$PYTHON" in "$NEXT"|"$NEXT".dev*) ;; *) echo "python 판 형식 오류: $PYTHON" >&2; exit 1 ;; esac
+
+  pr-title:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/pr-title.yml

@@ -1,0 +1,39 @@
+# PR 제목이 Conventional Commits 인지 검사하는 재사용 워크플로(squash 커밋 제목 = 다음 판 계산 근거)
+# 호출 쪽은 pull_request 이벤트(opened·edited·synchronize·reopened)에서 부른다.
+name: pr-title
+
+on:
+  workflow_call:
+    inputs:
+      title:
+        description: 검사할 제목(빈 값이면 호출 쪽 PR 제목)
+        type: string
+        default: ''
+      runner:
+        description: 러너 라벨
+        type: string
+        default: ubuntu-latest
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - name: Conventional Commits 확인
+        env:
+          TITLE: ${{ inputs.title || github.event.pull_request.title }}
+        run: |
+          set -eu
+          [ -n "$TITLE" ] || { echo "제목이 비어 있음(pull_request 이벤트가 아니면 title 입력을 지정)" >&2; exit 1; }
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'
+          if ! printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+            echo "PR 제목이 Conventional Commits 형식이 아님: $TITLE" >&2
+            echo "형식: <type>(<scope>)!: <제목>, type: feat fix docs style refactor perf test build ci chore revert" >&2
+            exit 1
+          fi
+          if [ "${#TITLE}" -gt 100 ]; then
+            echo "PR 제목이 100자를 넘음(${#TITLE}자): $TITLE" >&2
+            exit 1
+          fi
