@@ -80,6 +80,7 @@ job 을 보내기 전에 이 action 으로 묻는다. GitHub 호스트 Linux·Wi
 
 `status_url` 이 있는데 `fallback` 이면 `::warning::` 주석을 남긴다(조용히 대체 경로로만 도는 상태를 드러냄). 결과는 step summary 에
 역할 → 라벨 표로 남는다. 입력은 `env` 로만 셸에 넘기고, 리다이렉트는 http·https 로 2번까지만 따른다.
+재시도는 curl `--retry` 가 아니라 셸 반복이다(`--retry` 는 `Retry-After` 헤더만큼 기다려 10초 상한을 넘길 수 있음). 실패하면 종류와 상관없이 1초 뒤 한 번 더 시도한다.
 
 ```yaml
 jobs:

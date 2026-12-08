@@ -54,26 +54,25 @@ jobs:
           printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'
           case "$PYTHON" in "$NEXT"|"$NEXT".dev*) ;; *) echo "python 판 형식 오류: $PYTHON" >&2; exit 1 ;; esac
 
-  # 러너 고르기 composite action 을 GitHub 호스트 Linux·Windows 에서 실제로 돌린다(로컬 상태 서버·닿지 않는 주소·빈 주소).
+  # 러너 고르기 composite action 을 GitHub 호스트 Linux·Windows 에서 실제로 돌린다.
+  # 가짜 상태 서버(tests/data/status_server.py): 정상 응답, 503 + Retry-After: 20, 4KB 초과, 시간 초과(timeout 7 → 4.5초로 줄임). 그 밖에 닿지 않는 주소·빈 주소.
   pick-runner-action:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # 실측 전 어림: 체크아웃 + 세 번 실행(닿지 않는 주소는 재시도 1초 포함) 1분 안팎
+    # 실측 전 어림: 체크아웃 + 여섯 번 실행(시간 초과 경우 10초) 1~2분
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: 로컬 상태 서버 띄우기
+      - name: 가짜 상태 서버 띄우기
         shell: bash
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/www"
-          printf '%s' '{"linux":"my-linux-small","linux-large":"bad label","gpu":"x"}' > "$RUNNER_TEMP/www/runners"
           py=python3
           if ! python3 -c '' >/dev/null 2>&1; then py=python; fi
-          "$py" -m http.server 18765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" </dev/null >/dev/null 2>&1 &
+          "$py" tests/data/status_server.py --port 18765 </dev/null >/dev/null 2>&1 &
           for _ in $(seq 1 20); do
             if curl -sf -o /dev/null http://127.0.0.1:18765/runners; then exit 0; fi
             sleep 0.5
@@ -91,6 +90,28 @@ jobs:
           timeout: "2"
       - id: empty
         uses: ./actions/pick-runner
+      - name: 시각 기록(503)
+        shell: bash
+        run: echo "T_BUSY=$(date +%s)" >> "$GITHUB_ENV"
+      - id: busy
+        uses: ./actions/pick-runner
+        with:
+          status_url: http://127.0.0.1:18765/retry-after
+      - name: 시각 기록(4KB 초과)
+        shell: bash
+        run: echo "T_BIG=$(date +%s)" >> "$GITHUB_ENV"
+      - id: big
+        uses: ./actions/pick-runner
+        with:
+          status_url: http://127.0.0.1:18765/big
+      - name: 시각 기록(시간 초과)
+        shell: bash
+        run: echo "T_SLOW=$(date +%s)" >> "$GITHUB_ENV"
+      - id: slow
+        uses: ./actions/pick-runner
+        with:
+          status_url: http://127.0.0.1:18765/slow
+          timeout: "7"
       - name: 출력 확인
         shell: bash
         env:
@@ -101,10 +122,17 @@ jobs:
           DOWN_SOURCE: ${{ steps.down.outputs.source }}
           EMPTY_MAP: ${{ steps.empty.outputs.map }}
           EMPTY_SOURCE: ${{ steps.empty.outputs.source }}
+          BUSY_MAP: ${{ steps.busy.outputs.map }}
+          BUSY_SOURCE: ${{ steps.busy.outputs.source }}
+          BIG_MAP: ${{ steps.big.outputs.map }}
+          BIG_SOURCE: ${{ steps.big.outputs.source }}
+          SLOW_SOURCE: ${{ steps.slow.outputs.source }}
         run: |
           set -eu
+          now=$(date +%s)
           default='{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"}'
           check() { if [ "$2" != "$3" ]; then echo "$1: 기대 $3, 실제 $2" >&2; exit 1; fi; }
+          within() { if [ "$2" -ge "$3" ]; then echo "$1: ${2}초 걸림(상한 ${3}초 미만)" >&2; exit 1; fi; echo "$1: ${2}초"; }
           check cluster.map "$CLUSTER_MAP" '{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest"}'
           check cluster.source "$CLUSTER_SOURCE" cluster
           check cluster.linux "$CLUSTER_LINUX" my-linux-small
@@ -112,6 +140,15 @@ jobs:
           check down.source "$DOWN_SOURCE" fallback
           check empty.map "$EMPTY_MAP" "$default"
           check empty.source "$EMPTY_SOURCE" fallback
+          check busy.map "$BUSY_MAP" "$default"
+          check busy.source "$BUSY_SOURCE" fallback
+          check big.map "$BIG_MAP" "$default"
+          check big.source "$BIG_SOURCE" fallback
+          check slow.source "$SLOW_SOURCE" fallback
+          # 시각 기록 단계 사이에는 action 하나와 기록 단계 하나가 들어 있다(단계 전환 여유 포함).
+          within busy $((T_BIG - T_BUSY)) 12
+          within big $((T_SLOW - T_BIG)) 12
+          within slow $((now - T_SLOW)) 14
 
   pr-title:
     if: github.event_name == 'pull_request'

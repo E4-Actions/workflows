@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -135,3 +140,123 @@ def test_cli_invalid_body_with_url_warns(tmp_path, capsys):
     outputs, _, stdout = run_cli(tmp_path, capsys, b"<html>", "0", True)
     assert outputs["source"] == "fallback"
     assert any(line.startswith("::warning") for line in stdout)
+
+
+# --- 셸 경로(action.yml 의 run 스크립트를 GitHub 의 bash 호출 방식 그대로 실행) ---
+
+ACTION_DIR = SCRIPT.parent
+SERVER_SPEC = importlib.util.spec_from_file_location(
+    "pick_runner_status_server",
+    Path(__file__).resolve().parent / "data" / "status_server.py",
+)
+assert SERVER_SPEC and SERVER_SPEC.loader
+status_server = importlib.util.module_from_spec(SERVER_SPEC)
+SERVER_SPEC.loader.exec_module(status_server)
+
+
+def action_script() -> str:
+    """action.yml 의 첫 run 블록(8칸 들여쓰기)을 꺼낸다."""
+    lines = (ACTION_DIR / "action.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("      run: |") + 1
+    body = []
+    for line in lines[start:]:
+        if line and not line.startswith("        "):
+            break
+        body.append(line[8:])
+    return "\n".join(body) + "\n"
+
+
+@pytest.fixture(scope="module")
+def server():
+    srv = status_server.serve(0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def run_action(tmp_path: Path, url: str, timeout: str = "5"):
+    """(GITHUB_OUTPUT 키값, stdout, 걸린 초)."""
+    out = tmp_path / "out"
+    out.write_text("", encoding="utf-8")
+    env = {
+        **os.environ,
+        "STATUS_URL": url,
+        "TIMEOUT": timeout,
+        "GITHUB_ACTION_PATH": str(ACTION_DIR),
+        "GITHUB_OUTPUT": str(out),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    start = time.monotonic()
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", action_script()],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    elapsed = time.monotonic() - start
+    assert proc.returncode == 0, proc.stderr
+    assert not list(tmp_path.glob("pick-runner-*")), "응답 임시 파일이 남음"
+    outputs = dict(line.split("=", 1) for line in out.read_text("utf-8").splitlines())
+    return outputs, proc.stdout, elapsed
+
+
+needs_shell = pytest.mark.skipif(
+    not (shutil.which("bash") and shutil.which("curl")), reason="bash·curl 필요"
+)
+PARTIAL = {**DEFAULT, "linux": "my-linux-small"}
+
+
+@needs_shell
+def test_shell_cluster(tmp_path, server):
+    outputs, stdout, _ = run_action(tmp_path, f"{server}/runners")
+    assert (json.loads(outputs["map"]), outputs["source"]) == (PARTIAL, "cluster")
+    assert "::warning" not in stdout
+
+
+@needs_shell
+@pytest.mark.parametrize(
+    ("path", "max_sec"),
+    [
+        (
+            "/retry-after",
+            3,
+        ),  # 503 + Retry-After: 20 이어도 기다리지 않음(시도 2회 + 1초)
+        ("/big", 3),  # 4KB 초과(curl 63)
+        ("/missing", 3),  # 404
+    ],
+)
+def test_shell_failures_fall_back_fast_with_warning(tmp_path, server, path, max_sec):
+    outputs, stdout, elapsed = run_action(tmp_path, f"{server}{path}")
+    assert (json.loads(outputs["map"]), outputs["source"]) == (DEFAULT, "fallback")
+    assert "::warning title=pick-runner::" in stdout
+    assert elapsed < max_sec
+
+
+@needs_shell
+@pytest.mark.parametrize(
+    ("timeout", "low", "high", "warns"),
+    [
+        ("1", 2.5, 4.5, False),  # 1 + 1 + 1
+        ("7", 9.5, 11.5, False),  # 4.5 로 줄임: 4.5 + 1 + 4.5
+        ("1.5", 9.5, 11.5, True),  # 정수 아님 → 경고 + 4.5
+        ("0", 9.5, 11.5, True),
+    ],
+)
+def test_shell_timeout_normalized(tmp_path, server, timeout, low, high, warns):
+    outputs, stdout, elapsed = run_action(tmp_path, f"{server}/slow", timeout)
+    assert outputs["source"] == "fallback"
+    assert low < elapsed < high
+    assert ("timeout 은" in stdout) is warns
+
+
+@needs_shell
+def test_shell_empty_url_is_silent(tmp_path):
+    outputs, stdout, elapsed = run_action(tmp_path, "")
+    assert (json.loads(outputs["map"]), outputs["source"]) == (DEFAULT, "fallback")
+    assert "::warning" not in stdout
+    assert elapsed < 2
