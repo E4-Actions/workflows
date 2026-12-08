@@ -139,6 +139,7 @@ jobs:
 | `release_notes` | | 기본 문구 | Release 본문 |
 | `runner_linux`·`runner_windows` | | `ubuntu-latest`·`windows-latest` | 러너 라벨 |
 | `linux_container`·`linux_python_dir`·`linux_platform_tag` | | manylinux_2_28 | Linux 빌드 컨테이너 |
+| `linux_container_mirror` | | 빈 값(호출 저장소 변수 `QUAY_MIRROR`) | quay.io 이미지를 거쳐 받을 pull-through 캐시 `host[:port]`. `check-inputs` 러너에서 `http://<주소>/v2/` 가 3초 안에 답하고 `runner_linux` 가 `runner_dist` 와 같을 때만 `quay.io/<경로>` → `<주소>/<경로>` 로 바꾼다(자체 호스팅 러너용, GitHub 러너로 넘어가면 원래 이름). 판정은 `scripts/linux_container.py` |
 | `release_python_version` | | `3.12` | Release 잡 파이썬 |
 | `dist_repo` | | 빈 값 | 공개 배포 저장소 `owner/repo`. 있으면 정식판 Release 를 그곳으로 복사(빈 값이면 아래 배포 기능 전부 꺼짐) |
 | `dist_expect` | `dist_repo` 가 있으면 | 빈 값 | 배포 첨부 이름 패턴(줄바꿈 구분 fnmatch, `SHA256SUMS` 제외) |

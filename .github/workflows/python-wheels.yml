@@ -97,6 +97,10 @@ on:
         description: Linux 빌드 컨테이너 이미지(manylinux)
         type: string
         default: quay.io/pypa/manylinux_2_28_x86_64
+      linux_container_mirror:
+        description: quay.io 이미지를 거쳐 받을 캐시 레지스트리 host[:port](pull-through). 비우면 호출 저장소 변수 QUAY_MIRROR, 그것도 없으면 끔. check-inputs 러너에서 접속되고 runner_linux 가 runner_dist 와 같을 때만 쓴다
+        type: string
+        default: ''
       linux_python_dir:
         description: 컨테이너 안 파이썬 폴더(python_version 과 맞춰야 함)
         type: string
@@ -164,6 +168,8 @@ jobs:
   check-inputs:
     runs-on: ${{ inputs.runner_dist }}
     timeout-minutes: 5
+    outputs:
+      linux_container: ${{ steps.container.outputs.linux_container }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -174,6 +180,19 @@ jobs:
 
       - name: gh 준비(없으면 설치)
         run: bash .workflows/scripts/setup-gh.sh
+
+      # 자체 호스팅 러너면 quay.io 이미지를 클러스터 안 캐시로 받게 이름을 바꾼다(접속 안 되면 원래 이름)
+      - name: Linux 빌드 컨테이너 이름 결정
+        id: container
+        env:
+          IMAGE: ${{ inputs.linux_container }}
+          MIRROR: ${{ inputs.linux_container_mirror || vars.QUAY_MIRROR }}
+          SAME_RUNNER: ${{ inputs.runner_linux == inputs.runner_dist }}
+        run: |
+          set -eu
+          same=; [ "$SAME_RUNNER" = true ] && same=--same-runner
+          python3 .workflows/scripts/linux_container.py --image "$IMAGE" --mirror "$MIRROR" $same \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
       - name: 입력 검증
         env:
@@ -257,7 +276,7 @@ jobs:
             container: ''
           - os: linux
             runner: ${{ inputs.runner_linux }}
-            container: ${{ inputs.linux_container }}
+            container: ${{ needs.check-inputs.outputs.linux_container }}
     container: ${{ matrix.container }}
     env:
       # 판은 저장소에 적지 않고 CI 가 강제(hatch-vcs·setuptools-scm)
