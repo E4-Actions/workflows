@@ -165,6 +165,16 @@ jobs:
     runs-on: ${{ inputs.runner_dist }}
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
       - name: 입력 검증
         env:
           REF: ${{ inputs.ref }}
@@ -499,6 +509,16 @@ jobs:
         with:
           python-version: ${{ inputs.release_python_version }}
 
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
@@ -565,6 +585,9 @@ jobs:
           ref: ${{ inputs.workflows_ref }}
           path: .workflows
           persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
 
       - name: 배포 저장소 이름 나누기
         id: dist-names
@@ -656,6 +679,9 @@ jobs:
           ref: ${{ inputs.workflows_ref }}
           path: .workflows
           persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
 
       - name: 배포 저장소 이름 나누기
         id: dist-names

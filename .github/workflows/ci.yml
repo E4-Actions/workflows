@@ -150,6 +150,31 @@ jobs:
           within big $((T_SLOW - T_BIG)) 12
           within slow $((now - T_SLOW)) 14
 
+  # gh 가 PATH 에 없는 러너(자체 호스팅 ARC 같은)를 흉내: gh 를 숨기고 설치 단계를 돌려 실제로 받아지는지 본다
+  setup-gh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: gh 숨기기
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/nogh"
+          for t in bash curl tar sha256sum uname mktemp cut sleep rm mkdir cp chmod cat gzip; do ln -s "$(command -v "$t")" "$RUNNER_TEMP/nogh/$t"; done
+          echo "NOGH_PATH=$RUNNER_TEMP/nogh" >> "$GITHUB_ENV"
+      - name: 설치 단계 실행(gh 없는 PATH)
+        run: |
+          set -eu
+          : > "$RUNNER_TEMP/gh_path"
+          if PATH="$NOGH_PATH" command -v gh; then echo "gh 가 숨겨지지 않음" >&2; exit 1; fi
+          PATH="$NOGH_PATH" GITHUB_PATH="$RUNNER_TEMP/gh_path" bash scripts/setup-gh.sh
+          cat "$RUNNER_TEMP/gh_path" >> "$GITHUB_PATH"
+      - name: gh 확인
+        run: |
+          set -eu
+          gh --version
+          test "$(command -v gh)" = "$RUNNER_TEMP/gh/bin/gh"
+
   pr-title:
     if: github.event_name == 'pull_request'
     uses: ./.github/workflows/pr-title.yml

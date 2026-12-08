@@ -52,6 +52,16 @@ jobs:
       version: ${{ steps.next.outputs.version }}
       sha: ${{ steps.head.outputs.sha }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
       # 기준 브랜치 HEAD 를 한 번만 읽어 고정: 이후 단계는 모두 이 sha 만 씀
       - id: head
         env:
@@ -73,6 +83,7 @@ jobs:
           repository: E4-Actions/workflows
           ref: ${{ inputs.workflows_ref }}
           path: .workflows
+          persist-credentials: false
 
       - id: calc
         env:

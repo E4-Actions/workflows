@@ -60,6 +60,9 @@ jobs:
           ref: ${{ inputs.workflows_ref }}
           path: .workflows
 
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
       - name: 입력 검증
         run: |
           set -eu
