@@ -152,6 +152,17 @@ GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
         bash install.sh
 ```
 
+### 의존 라이브러리 wheel 목록
+
+프로그램이 비공개 라이브러리(예: `L`)에 기대면, 그 라이브러리도 `L-dist` 공개 배포를 두고 프로그램 쪽은 **의존 dist wheel 목록**
+(wheel 이름·`<저장소>-dist`·태그)을 한 곳에서 만들어 반복한다. 목록은 pyproject `[tool.uv.sources]` 의 git+tag 항목에서 뽑는다.
+
+- 개발 빌드(`uv sync`)만 비공개 git 의존을 쓰고, 그 저장소를 읽는 토큰은 CI 단계의 `GIT_CONFIG_*` 주소 치환으로만 넘긴다.
+- 설치 스크립트, 설치 시험 훅(`pre_build`·`post_install`), 이미지 빌드는 토큰 없이 `L-dist` Release 의 wheel 을 받아 `SHA256SUMS` 로 대조하고 `--with` 로 함께 설치한다.
+  그래서 `private_token`·이미지 `build_secret` 이 필요 없다.
+- 설치 스크립트의 태그 자리표시는 의존마다 하나씩 두고 Release 때 채운다. 오프라인 폴더 설치는 목록의 wheel 이 모두 있어야 한다.
+- 이름으로 설치하지 않고 로컬 wheel 경로로 설치하므로 패키지 색인의 같은 이름 패키지를 받지 않는다. 배포 이름은 흔하지 않게 짓는다.
+
 ### main 브랜치 파일(`dist_branch_files`)
 
 설치 스크립트처럼 늘 최신이어야 하는 파일을 배포 저장소 main 에 두어 `https://github.com/<owner>/X-dist/raw/main/<파일>` 로 받게 한다.
