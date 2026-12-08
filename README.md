@@ -19,6 +19,7 @@
 | 경로 | 역할 |
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
+| `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻고, 실패하면 GitHub 러너로 대체 |
 | `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
 | `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
@@ -26,12 +27,13 @@
 | `.github/workflows/cut-release.yml` | 수동 실행 입구: 정식 태그 생성 |
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
+| `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
 | `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |
 | `scripts/create_dist_repo.py` | 공개 배포 저장소 `<이름>-dist` 생성 |
 | `templates/dist/` | 배포 저장소 첫 커밋용 README·LICENSE 템플릿 |
-| `tests/` | 위 스크립트의 pytest |
+| `tests/` | 위 스크립트·action 도구의 pytest |
 
 ## actions/version
 
@@ -49,6 +51,67 @@
 | `count` | `15` | 기준 태그 뒤 커밋 수 |
 | `sha` | 40자 | `ref` 의 커밋 |
 | `is_release` | `false` | `ref` 가 정식 태그 자체(count 0)면 `true` |
+
+## actions/pick-runner
+
+`uses: E4-Actions/workflows/actions/pick-runner@v1`. 워크플로는 러너 라벨 대신 역할(`linux`·`linux-large`·`windows`)만 쓰고,
+실제 라벨은 상태 주소가 답한다. 그래서 러너를 늘리거나 바꿔도 워크플로를 고치지 않는다. 주소가 비었거나 답이 없으면
+내장 기본 map 으로 GitHub 호스트 러너에서 돈다. 오프라인 self-hosted 러너로 보낸 job 은 실패하지 않고 오래 queued 로 남으므로,
+job 을 보내기 전에 이 action 으로 묻는다. GitHub 호스트 Linux·Windows 러너에서 돈다(bash·curl·`python3` 또는 `python`).
+
+| 입력 | 기본 | 뜻 |
+|---|---|---|
+| `status_url` | 빈 값 | 역할 → 라벨 JSON 객체를 주는 주소(http·https). 비면 묻지 않고 기본 map |
+| `timeout` | `5` | 시도당 제한 시간(초, 양의 정수). 재시도 1회(대기 1초)를 합쳐 10초를 넘지 않게 5 이상은 4.5초로 줄인다 |
+
+| 출력 | 예 | 뜻 |
+|---|---|---|
+| `map` | `{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest"}` | 줄바꿈 없는 한 줄 JSON. 기본 map 의 역할을 모두 담는다 |
+| `source` | `cluster` | 응답 값을 하나라도 썼으면 `cluster`, 아니면 `fallback` |
+
+내장 기본 map: `{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"}`.
+
+판정:
+
+1. curl 이 실패하면(시간 초과·연결 실패·DNS·4xx·5xx, 4096 바이트 초과) 기본 map, `source=fallback`.
+2. 응답이 JSON 객체가 아니면 기본 map, `fallback`.
+3. 기본 map 의 역할마다 응답 값이 라벨 패턴 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 에 맞는 문자열이면 그 값, 아니면(없음·패턴 위반) 기본값.
+   응답에만 있는 역할은 버린다(대체 경로에서 없는 역할이 되지 않게). 새 역할은 상태 쪽 역할표와 이 action 의 기본 map 에 함께 더한다.
+4. 응답 값을 하나도 못 썼으면 `fallback`, 하나라도 썼으면 `cluster`.
+
+`status_url` 이 있는데 `fallback` 이면 `::warning::` 주석을 남긴다(조용히 대체 경로로만 도는 상태를 드러냄). 결과는 step summary 에
+역할 → 라벨 표로 남는다. 입력은 `env` 로만 셸에 넘기고, 리다이렉트는 http·https 로 2번까지만 따른다.
+재시도는 curl `--retry` 가 아니라 셸 반복이다(`--retry` 는 `Retry-After` 헤더만큼 기다려 10초 상한을 넘길 수 있음). 실패하면 종류와 상관없이 1초 뒤 한 번 더 시도한다.
+
+```yaml
+jobs:
+  runner:
+    runs-on: ubuntu-latest   # 고르는 job 자체는 늘 GitHub 호스트 러너
+    timeout-minutes: 2
+    outputs:
+      map: ${{ steps.pick.outputs.map }}
+    steps:
+      - id: pick
+        uses: E4-Actions/workflows/actions/pick-runner@v1
+        with:
+          status_url: ${{ vars.ARC_STATUS_URL }}
+
+  test:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.map).linux }}
+    steps:
+      - run: echo "러너 $RUNNER_NAME"
+
+  wheels:
+    needs: runner
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    with:
+      # ... 기존 입력 ...
+      runner_linux: ${{ fromJSON(needs.runner.outputs.map).linux }}
+      runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
+```
+
+남는 위험: 고른 직후 상태 쪽이 죽으면 그 run 은 queued 로 남는다(재실행). 공용 워크플로의 러너 입력 기본값은 그대로라 이 action 을 쓰지 않는 호출 쪽은 바뀌지 않는다.
 
 ## python-wheels
 
