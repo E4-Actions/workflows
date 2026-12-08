@@ -239,19 +239,26 @@ def test_shell_failures_fall_back_fast_with_warning(tmp_path, server, path, max_
 
 @needs_shell
 @pytest.mark.parametrize(
-    ("timeout", "low", "high", "warns"),
+    ("timeout", "low", "high"),
     [
-        ("1", 2.5, 4.5, False),  # 1 + 1 + 1
-        ("7", 9.5, 11.5, False),  # 4.5 로 줄임: 4.5 + 1 + 4.5
-        ("1.5", 9.5, 11.5, True),  # 정수 아님 → 경고 + 4.5
-        ("0", 9.5, 11.5, True),
+        ("1", 2.5, 4.5),  # 1 + 1 + 1
+        ("7", 9.5, 11.5),  # 4.5 로 줄임: 4.5 + 1 + 4.5
     ],
 )
-def test_shell_timeout_normalized(tmp_path, server, timeout, low, high, warns):
+def test_shell_timeout_bounds_total_time(tmp_path, server, timeout, low, high):
     outputs, stdout, elapsed = run_action(tmp_path, f"{server}/slow", timeout)
     assert outputs["source"] == "fallback"
     assert low < elapsed < high
-    assert ("timeout 은" in stdout) is warns
+    assert "timeout 은" not in stdout
+
+
+@needs_shell
+@pytest.mark.parametrize("timeout", ["1.5", "0", ""])
+def test_shell_invalid_timeout_warns(tmp_path, server, timeout):
+    # 곧바로 실패하는 주소로 돌려 경고만 본다(시간 상한은 위 시험이 본다)
+    outputs, stdout, _ = run_action(tmp_path, f"{server}/missing", timeout)
+    assert outputs["source"] == "fallback"
+    assert "::warning title=pick-runner::timeout 은" in stdout
 
 
 @needs_shell
