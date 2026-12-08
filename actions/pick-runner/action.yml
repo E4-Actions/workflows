@@ -1,0 +1,53 @@
+name: pick-runner
+description: 러너 상태 주소에 역할 → 러너 라벨 map 을 묻고, 실패하면 GitHub 러너 기본 map 으로 대체한다. bash·curl·python3(또는 python) 이 있는 러너(GitHub 호스트 Linux·Windows)에서 돈다.
+inputs:
+  status_url:
+    description: 역할 → 라벨 JSON 을 주는 주소(http·https). 비면 묻지 않고 기본 map 을 쓴다
+    required: false
+    default: ""
+  timeout:
+    description: 시도당 제한 시간(초, 정수). 재시도 1회를 합쳐 10초를 넘지 않게 5 이상은 4.5초로 줄인다
+    required: false
+    default: "5"
+outputs:
+  map:
+    description: '한 줄 JSON(예 {"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"})'
+    value: ${{ steps.pick.outputs.map }}
+  source:
+    description: cluster(응답 값을 하나라도 씀) 또는 fallback(기본 map)
+    value: ${{ steps.pick.outputs.source }}
+runs:
+  using: composite
+  steps:
+    - id: pick
+      shell: bash
+      env:
+        STATUS_URL: ${{ inputs.status_url }}
+        TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -u
+        # Windows 러너는 python3 가 없거나 스토어 안내 껍데기일 수 있어 실제로 실행되는 쪽을 고른다.
+        py=python3
+        if ! python3 -c '' >/dev/null 2>&1; then py=python; fi
+        url_flag=--no-url
+        curl_exit=skip
+        body="${RUNNER_TEMP:-/tmp}/pick-runner-$$.body"
+        if [ -n "$STATUS_URL" ]; then
+          url_flag=--url-set
+          case "$TIMEOUT" in
+            [1-4]) per_try="$TIMEOUT" ;;
+            *[!0-9]* | "" | 0) echo "::warning title=pick-runner::timeout 은 양의 정수여야 한다: 4.5초로 쓴다"; per_try=4.5 ;;
+            *) per_try=4.5 ;;
+          esac
+          # 시도 2회(재시도 대기 1초 포함) 합계 ≤ 10초. 4KB 를 넘는 응답은 받다가 끊고, http·https 만 허용한다.
+          curl_exit=0
+          curl --silent --show-error --fail --location --max-redirs 2 --proto '=http,https' --proto-redir '=http,https' \
+            --max-time "$per_try" --retry 1 --retry-delay 1 --retry-connrefused \
+            --max-filesize 4096 --header 'Accept: application/json' \
+            --output "$body" -- "$STATUS_URL" || curl_exit=$?
+        fi
+        rc=0
+        "$py" "$GITHUB_ACTION_PATH/pick_runner.py" --body "$body" --curl-exit "$curl_exit" "$url_flag" \
+          --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" || rc=$?
+        rm -f "$body"
+        exit "$rc"

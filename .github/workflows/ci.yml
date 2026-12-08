@@ -1,4 +1,4 @@
-# 자체 CI: 테스트, actionlint, PR 제목 검사, 판 계산 composite action 실행 확인
+# 자체 CI: 테스트, actionlint, PR 제목 검사, 판 계산·러너 고르기 composite action 실행 확인
 name: ci
 
 on:
@@ -53,6 +53,65 @@ jobs:
           printf '%s' "$NEXT" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
           printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'
           case "$PYTHON" in "$NEXT"|"$NEXT".dev*) ;; *) echo "python 판 형식 오류: $PYTHON" >&2; exit 1 ;; esac
+
+  # 러너 고르기 composite action 을 GitHub 호스트 Linux·Windows 에서 실제로 돌린다(로컬 상태 서버·닿지 않는 주소·빈 주소).
+  pick-runner-action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # 실측 전 어림: 체크아웃 + 세 번 실행(닿지 않는 주소는 재시도 1초 포함) 1분 안팎
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 로컬 상태 서버 띄우기
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/www"
+          printf '%s' '{"linux":"my-linux-small","linux-large":"bad label","gpu":"x"}' > "$RUNNER_TEMP/www/runners"
+          py=python3
+          if ! python3 -c '' >/dev/null 2>&1; then py=python; fi
+          "$py" -m http.server 18765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" </dev/null >/dev/null 2>&1 &
+          for _ in $(seq 1 20); do
+            if curl -sf -o /dev/null http://127.0.0.1:18765/runners; then exit 0; fi
+            sleep 0.5
+          done
+          echo "상태 서버가 뜨지 않음" >&2
+          exit 1
+      - id: cluster
+        uses: ./actions/pick-runner
+        with:
+          status_url: http://127.0.0.1:18765/runners
+      - id: down
+        uses: ./actions/pick-runner
+        with:
+          status_url: http://127.0.0.1:9/runners
+          timeout: "2"
+      - id: empty
+        uses: ./actions/pick-runner
+      - name: 출력 확인
+        shell: bash
+        env:
+          CLUSTER_MAP: ${{ steps.cluster.outputs.map }}
+          CLUSTER_SOURCE: ${{ steps.cluster.outputs.source }}
+          CLUSTER_LINUX: ${{ fromJSON(steps.cluster.outputs.map).linux }}
+          DOWN_MAP: ${{ steps.down.outputs.map }}
+          DOWN_SOURCE: ${{ steps.down.outputs.source }}
+          EMPTY_MAP: ${{ steps.empty.outputs.map }}
+          EMPTY_SOURCE: ${{ steps.empty.outputs.source }}
+        run: |
+          set -eu
+          default='{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"}'
+          check() { if [ "$2" != "$3" ]; then echo "$1: 기대 $3, 실제 $2" >&2; exit 1; fi; }
+          check cluster.map "$CLUSTER_MAP" '{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest"}'
+          check cluster.source "$CLUSTER_SOURCE" cluster
+          check cluster.linux "$CLUSTER_LINUX" my-linux-small
+          check down.map "$DOWN_MAP" "$default"
+          check down.source "$DOWN_SOURCE" fallback
+          check empty.map "$EMPTY_MAP" "$default"
+          check empty.source "$EMPTY_SOURCE" fallback
 
   pr-title:
     if: github.event_name == 'pull_request'
