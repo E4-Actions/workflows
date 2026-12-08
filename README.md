@@ -27,7 +27,7 @@
 | `.github/workflows/cut-release.yml` | 수동 실행 입구: 정식 태그 생성 |
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
-| `scripts/setup-gh.sh` | gh 가 없는 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에서 도는 설치 단계. 자체 호스팅 러너에 gh 가 없으면 job 이 공식 릴리스(gh 2.106.1 Linux x64·arm64, sha256 상수 검증)에서 `$RUNNER_TEMP/gh/bin` 으로 설치한다. gh 가 있으면(GitHub 호스팅 러너) 아무것도 하지 않는다 |
+| `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
 | `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |

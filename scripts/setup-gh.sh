@@ -40,7 +40,7 @@ trap 'rm -rf "$work"' EXIT
 
 ok=
 for attempt in 1 2 3; do
-  if curl --fail --silent --show-error --location --output "$work/$name.tar.gz" "$base/$name.tar.gz"; then
+  if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 --output "$work/$name.tar.gz" "$base/$name.tar.gz"; then
     ok=1
     break
   fi

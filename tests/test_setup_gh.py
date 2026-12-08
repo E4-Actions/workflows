@@ -38,13 +38,20 @@ def make_release(root: Path, version: str = "9.9.9", arch: str = "amd64") -> tup
     return rel.as_uri(), hashlib.sha256(blob).hexdigest()
 
 
-def run(tmp: Path, *, with_gh: bool, env_extra: dict[str, str]) -> tuple[subprocess.CompletedProcess, Path, Path]:
+def run(
+    tmp: Path, *, with_gh: bool, env_extra: dict[str, str], machine: str | None = None
+) -> tuple[subprocess.CompletedProcess, Path, Path]:
     bindir = tmp / "tools"
     bindir.mkdir()
     for tool in TOOLS:
         found = shutil.which(tool)
         assert found, tool
         (bindir / tool).symlink_to(found)
+    if machine is not None:
+        # uname -m 만 바꾼 가짜(arch 고르기 분기 시험용)
+        (bindir / "uname").unlink()
+        (bindir / "uname").write_text(f'#!/bin/sh\nif [ "$1" = -m ]; then echo {machine}; else echo Linux; fi\n')
+        (bindir / "uname").chmod(0o755)
     if with_gh:
         (bindir / "gh").write_text("#!/bin/sh\necho gh preinstalled\n")
         (bindir / "gh").chmod(0o755)
@@ -100,3 +107,20 @@ def test_unsupported_arch_fails(tmp_path: Path) -> None:
     result, _, _ = run(tmp_path, with_gh=False, env_extra={"SETUP_GH_ARCH": "riscv"})
     assert result.returncode != 0
     assert "지원하지 않는 arch" in result.stderr
+
+
+# 공식 gh_2.106.1_checksums.txt 의 값. 스크립트 상수를 바꾸거나 arch 끼리 뒤바꾸면 여기서 잡힌다
+@pytest.mark.parametrize(
+    ("machine", "arch", "want"),
+    [
+        ("x86_64", "amd64", "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d"),
+        ("aarch64", "arm64", "b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024"),
+    ],
+)
+def test_default_hash_follows_uname(tmp_path: Path, machine: str, arch: str, want: str) -> None:
+    base, _ = make_release(tmp_path, arch=arch)
+    env = {"SETUP_GH_VERSION": "9.9.9", "SETUP_GH_BASE_URL": base}
+    result, _, gh_path = run(tmp_path, with_gh=False, env_extra=env, machine=machine)
+    assert result.returncode != 0
+    assert f"기대 {want}" in result.stderr
+    assert gh_path.read_text() == ""

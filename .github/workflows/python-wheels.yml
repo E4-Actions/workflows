@@ -534,7 +534,7 @@ jobs:
           mkdir -p "$ASSET_DIR"
           bash -c "$HOOK"
 
-      # 러너 기본 gh 사용. --clobber: 재실행해도 같은 이름 파일을 덮어씀
+      # 러너 gh(없으면 위 단계에서 설치한 gh) 사용. --clobber: 재실행해도 같은 이름 파일을 덮어씀
       - name: Release 첨부
         shell: bash
         env:
