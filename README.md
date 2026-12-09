@@ -318,7 +318,13 @@ uv run --script scripts/create_dist_repo.py --owner <owner> --name X [--visibili
 | `build_args` | | | 추가 build-arg(줄바꿈 KEY=VALUE) |
 | `build_secret_id` | | `gh_token` | BuildKit secret 이름 |
 | `verify_command` | | | push 전 검증 훅(`IMAGE_TAG`·`IMAGE_TAGS`) |
+| `cache_registry` | | 빈 값(호출 저장소 변수 `BUILD_CACHE`) | buildx 캐시용 레지스트리 `host[:port]`(HTTP, 인증 없음). 빌드 잡 러너에서 `http://<주소>/v2/` 가 5초 안에 답하면 `type=registry,ref=<주소>/<저장소>:cache-<channel>,registry.insecure=true` 를 캐시로 쓰고, 아니면 `type=gha`. ref 는 소문자 |
+| `push` | | `true` | `false` 면 빌드·검증만 하고 올리지 않음(로그인 생략). 동시성 그룹이 `push`/`check` 로 갈려 두 호출이 서로 기다리지 않음 |
+| `skip_checks` | | `false` | `true` 면 `verify_command`·`test_target` 생략. 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돎 |
 | `runner`·`timeout_minutes` | | `ubuntu-latest`·60 | |
+
+빠르게 내기: wheel 사슬과 병렬로 `push: false` 호출(`*-image-check`)이 빌드·검증하며 캐시를 채우고, wheel·check 성공 뒤 `push: true`·`skip_checks: true` 호출(`*-image`)이 같은 캐시로 다시 빌드해 올린다. 일회용 러너라 잡 사이에 빌드 결과를 못 넘겨 캐시 레지스트리가 필요하다.
+보안: 캐시 레지스트리는 인증이 없어 클러스터 안 누구나 캐시를 덮어쓸 수 있다. 호출 `release.yml` 은 push·dispatch 전용이라 포크 PR 경로가 없어야 한다(포크 PR 에서 이 워크플로를 부르지 말 것). `vars.BUILD_CACHE` 는 재사용 워크플로 안에서도 호출 저장소의 변수다.
 
 secret: `build_secret`(선택, Dockerfile RUN 에만 노출), `registry_token`(기본 `github.token`). 태그: dev 는 `<label>`·`edge`, release 는 `v<version>`·`sha-<7자리>`, `latest` 는 없다.
 호출 잡에 `packages: write` 가 있어야 한다. 출력은 없다.
