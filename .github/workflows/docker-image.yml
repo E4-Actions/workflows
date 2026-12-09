@@ -135,15 +135,16 @@ jobs:
           HOST: ${{ inputs.cache_registry || vars.BUILD_CACHE }}
           REPO: ${{ github.repository }}
           CHANNEL: ${{ inputs.channel }}
+          IMAGE: ${{ inputs.image }}
           SKIP_CHECKS: ${{ inputs.skip_checks }}
         run: |
           set -eu
           use=false
           if [ -n "$HOST" ] && curl -fsS --max-time 5 "http://$HOST/v2/" >/dev/null; then
             use=true
-            ref=$(printf '%s/%s:cache-%s' "$HOST" "$REPO" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
+            ref=$(printf '%s/%s/%s:cache-%s' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
             echo "from=type=registry,ref=$ref,registry.insecure=true" >> "$GITHUB_OUTPUT"
-            echo "to=type=registry,ref=$ref,mode=max,registry.insecure=true" >> "$GITHUB_OUTPUT"
+            echo "to=type=registry,ref=$ref,mode=max,registry.insecure=true,ignore-error=true" >> "$GITHUB_OUTPUT"
             echo "빌드 캐시: 레지스트리 $ref"
           else
             echo "from=type=gha" >> "$GITHUB_OUTPUT"
