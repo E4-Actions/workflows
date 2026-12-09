@@ -55,6 +55,18 @@ on:
         description: "push 전 이미지 검증 명령(bash). 환경 변수 IMAGE_TAG(첫 태그)·IMAGE_TAGS(전체, 줄바꿈 구분) 제공. 실패하면 push 하지 않음"
         type: string
         default: ''
+      cache_registry:
+        description: "buildx 캐시로 쓸 레지스트리 host[:port](HTTP, 인증 없음). 비우면 호출 저장소 변수 BUILD_CACHE, 그것도 없으면 type=gha. 빌드 잡 러너에서 http://<주소>/v2/ 가 5초 안에 답할 때만 쓴다"
+        type: string
+        default: ''
+      push:
+        description: false 면 빌드·검증만 하고 레지스트리에 올리지 않음(로그인도 생략)
+        type: boolean
+        default: true
+      skip_checks:
+        description: true 면 verify_command·test_target 을 생략(같은 캐시로 이미 검증한 뒤 push 만 할 때). 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돈다
+        type: boolean
+        default: false
       runner:
         description: 러너 라벨
         type: string
@@ -75,7 +87,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-image-${{ inputs.channel }}-${{ inputs.label }}
+  group: docker-image-${{ inputs.channel }}-${{ inputs.label }}-${{ inputs.push && 'push' || 'check' }}
   cancel-in-progress: false
 
 jobs:
@@ -116,7 +128,36 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      # 캐시 레지스트리는 이 잡의 러너에서 접속을 확인한다(러너마다 클러스터 안인지 다름)
+      # vars 는 호출 저장소의 변수다. ref 는 저장소·채널별(소문자)
+      - id: cache
+        env:
+          HOST: ${{ inputs.cache_registry || vars.BUILD_CACHE }}
+          REPO: ${{ github.repository }}
+          CHANNEL: ${{ inputs.channel }}
+          IMAGE: ${{ inputs.image }}
+          SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: |
+          set -eu
+          use=false
+          if [ -n "$HOST" ] && curl -fsS --max-time 5 "http://$HOST/v2/" >/dev/null; then
+            use=true
+            ref=$(printf '%s/%s/%s:cache-%s' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
+            echo "from=type=registry,ref=$ref,registry.insecure=true" >> "$GITHUB_OUTPUT"
+            echo "to=type=registry,ref=$ref,mode=max,registry.insecure=true,ignore-error=true" >> "$GITHUB_OUTPUT"
+            echo "빌드 캐시: 레지스트리 $ref"
+          else
+            echo "from=type=gha" >> "$GITHUB_OUTPUT"
+            echo "to=type=gha,mode=max" >> "$GITHUB_OUTPUT"
+            echo "빌드 캐시: gha(레지스트리 ${HOST:-미지정} 사용 안 함)"
+          fi
+          echo "registry=$use" >> "$GITHUB_OUTPUT"
+          # 캐시 레지스트리를 쓸 때만 검증 생략을 허용
+          skip=false
+          [ "$use" = true ] && [ "${SKIP_CHECKS}" = true ] && skip=true
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
+        if: inputs.push
         with:
           registry: ${{ inputs.registry }}
           username: ${{ github.actor }}
@@ -171,8 +212,8 @@ jobs:
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
 
       - name: 태그 개수·비 root 실행 확인
         env:
@@ -188,7 +229,7 @@ jobs:
           [ "$uid" != "0" ]
 
       - name: 이미지 검증(verify_command)
-        if: inputs.verify_command != ''
+        if: inputs.verify_command != '' && steps.cache.outputs.skip != 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
           HOOK: ${{ inputs.verify_command }}
@@ -200,7 +241,7 @@ jobs:
           bash -c "$HOOK"
 
       - name: 시험 단계 빌드(test_target)
-        if: inputs.test_target != ''
+        if: inputs.test_target != '' && steps.cache.outputs.skip != 'true'
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.context }}
@@ -214,9 +255,10 @@ jobs:
             ${{ inputs.build_args }}
           secrets: |
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
-          cache-from: type=gha
+          cache-from: ${{ steps.cache.outputs.from }}
 
       - name: 태그 push
+        if: inputs.push
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
