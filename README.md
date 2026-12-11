@@ -54,7 +54,7 @@
 
 ## actions/pick-runner
 
-`uses: E4-Actions/workflows/actions/pick-runner@v1`. 워크플로는 러너 라벨 대신 역할(`linux`·`linux-large`·`windows`)만 쓰고,
+`uses: E4-Actions/workflows/actions/pick-runner@v1`. 워크플로는 러너 라벨 대신 역할(`linux`·`linux-large`·`windows`·`windows-large`)만 쓰고,
 실제 라벨은 상태 주소가 답한다. 그래서 러너를 늘리거나 바꿔도 워크플로를 고치지 않는다. 주소가 비었거나 답이 없으면
 내장 기본 map 으로 GitHub 호스트 러너에서 돈다. 오프라인 self-hosted 러너로 보낸 job 은 실패하지 않고 오래 queued 로 남으므로,
 job 을 보내기 전에 이 action 으로 묻는다. GitHub 호스트 Linux·Windows 러너에서 돈다(bash·curl·`python3` 또는 `python`).
@@ -66,10 +66,10 @@ job 을 보내기 전에 이 action 으로 묻는다. GitHub 호스트 Linux·Wi
 
 | 출력 | 예 | 뜻 |
 |---|---|---|
-| `map` | `{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest"}` | 줄바꿈 없는 한 줄 JSON. 기본 map 의 역할을 모두 담는다 |
+| `map` | `{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}` | 줄바꿈 없는 한 줄 JSON. 기본 map 의 역할을 모두 담는다 |
 | `source` | `cluster` | 응답 값을 하나라도 썼으면 `cluster`, 아니면 `fallback` |
 
-내장 기본 map: `{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"}`.
+내장 기본 map: `{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}`.
 
 판정:
 
