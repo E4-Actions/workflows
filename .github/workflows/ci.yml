@@ -130,10 +130,10 @@ jobs:
         run: |
           set -eu
           now=$(date +%s)
-          default='{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"}'
+          default='{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}'
           check() { if [ "$2" != "$3" ]; then echo "$1: 기대 $3, 실제 $2" >&2; exit 1; fi; }
           within() { if [ "$2" -ge "$3" ]; then echo "$1: ${2}초 걸림(상한 ${3}초 미만)" >&2; exit 1; fi; echo "$1: ${2}초"; }
-          check cluster.map "$CLUSTER_MAP" '{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest"}'
+          check cluster.map "$CLUSTER_MAP" '{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}'
           check cluster.source "$CLUSTER_SOURCE" cluster
           check cluster.linux "$CLUSTER_LINUX" my-linux-small
           check down.map "$DOWN_MAP" "$default"

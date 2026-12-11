@@ -30,11 +30,13 @@ DEFAULT = {
     "linux": "ubuntu-latest",
     "linux-large": "ubuntu-latest",
     "windows": "windows-latest",
+    "windows-large": "windows-latest",
 }
 CLUSTER = {
     "linux": "my-linux-small",
     "linux-large": "my-linux-large",
     "windows": "windows-latest",
+    "windows-large": "my-win-large",
 }
 
 

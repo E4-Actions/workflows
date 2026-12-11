@@ -11,7 +11,7 @@ inputs:
     default: "5"
 outputs:
   map:
-    description: '한 줄 JSON(예 {"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest"})'
+    description: '한 줄 JSON(예 {"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"})'
     value: ${{ steps.pick.outputs.map }}
   source:
     description: cluster(응답 값을 하나라도 씀) 또는 fallback(기본 map)

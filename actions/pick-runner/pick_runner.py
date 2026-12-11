@@ -26,6 +26,7 @@ DEFAULT_MAP: dict[str, str] = {
     "linux": "ubuntu-latest",
     "linux-large": "ubuntu-latest",
     "windows": "windows-latest",
+    "windows-large": "windows-latest",
 }
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_BODY_BYTES = 4096
