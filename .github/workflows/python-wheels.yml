@@ -110,13 +110,9 @@ on:
         type: string
         default: quay.io/pypa/manylinux_2_28_aarch64
       linux_arm64_platform_tag:
-        description: aarch64 wheel 의 manylinux 태그(repair 대상)
+        description: aarch64 wheel 의 manylinux 태그(scripts/retag_wheels.py 가 readelf 확인 뒤 붙임. glibc 상한도 이 태그에서 읽음)
         type: string
         default: manylinux_2_28_aarch64
-      linux_arm64_repair:
-        description: "aarch64 태그 정리 방식. auditwheel(기본: auditwheel repair) 또는 retag(auditwheel 이 거부할 때: glibc 요구·외부 라이브러리를 readelf 로 확인한 뒤 wheel tags 로 태그만 바꿈)"
-        type: string
-        default: auditwheel
       linux_container:
         description: Linux 빌드 컨테이너 이미지(manylinux)
         type: string
@@ -235,7 +231,6 @@ jobs:
       - name: 입력 검증
         env:
           STAGE: ${{ inputs.stage }}
-          ARM64_REPAIR: ${{ inputs.linux_arm64_repair }}
           REF: ${{ inputs.ref }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
@@ -244,7 +239,6 @@ jobs:
           set -eu
           fail() { echo "입력 오류: $1" >&2; exit 1; }
           case "$STAGE" in all | build | finish) ;; *) fail "stage 는 all·build·finish: $STAGE" ;; esac
-          case "$ARM64_REPAIR" in auditwheel | retag) ;; *) fail "linux_arm64_repair 는 auditwheel 또는 retag: $ARM64_REPAIR" ;; esac
           printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || fail "ref 는 40자 커밋 sha 여야 함: $REF"
           case "$CHANNEL" in
             dev)
@@ -332,7 +326,6 @@ jobs:
       LINUX_PLAT: ${{ inputs.linux_platform_tag }}
       ARM64: ${{ inputs.linux_arm64 }}
       ARM64_PLAT: ${{ inputs.linux_arm64_platform_tag }}
-      ARM64_REPAIR: ${{ inputs.linux_arm64_repair }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -377,46 +370,30 @@ jobs:
             "$LINUX_PY_DIR/bin/uv" run --script "$BUILD_SCRIPT" --out dist/plain
           fi
 
-      # manylinux 태그 붙이기. aarch64 방식(auditwheel·retag)은 입력 linux_arm64_repair 로 바꾼다
+      # aarch64 태그 정리는 이 저장소의 scripts/retag_wheels.py 가 한다. 빌드가 끝난 뒤에 받아 호출 저장소의
+      # 빌드(판 계산·소스 검사)에 영향을 주지 않는다. x86_64 의 auditwheel 은 aarch64 대상을 거부한다
+      - name: 보조 스크립트 받기(aarch64)
+        if: runner.os == 'Linux' && inputs.linux_arm64
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      # manylinux 태그 붙이기: x86_64 는 auditwheel repair, aarch64 는 readelf 로 확인한 뒤 태그만 바꿈(retag_wheels.py)
       - name: manylinux 태그 정리(Linux)
         if: runner.os == 'Linux'
         run: |
           set -eu
           PY="$LINUX_PY_DIR/bin/python"
-          # <방식> <대상 태그> <출력 폴더> <wheel>...
-          repair() {
-            mode=$1 plat=$2 out=$3; shift 3
-            mkdir -p "$out"
-            case "$mode" in
-              auditwheel) auditwheel repair --plat "$plat" -w "$out" "$@" ;;
-              retag)
-                "$PY" -m pip install --quiet --root-user-action=ignore wheel
-                limit=$(printf '%s' "$plat" | sed -E 's/^manylinux_([0-9]+)_([0-9]+)_.*/\1.\2/')
-                for w in "$@"; do
-                  tmp=$(mktemp -d)
-                  "$PY" -m zipfile -e "$w" "$tmp"
-                  find "$tmp" -name '*.so' > "$tmp.list"
-                  while IFS= read -r so; do
-                    # 외부 공유 라이브러리는 libc 계열만, 요구 glibc 는 대상 태그 이하
-                    extra=$(readelf -d "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -Ev '^(libc|libm|libdl|librt|libpthread|libutil|ld-linux-[a-z0-9_-]+)\.so' || true)
-                    [ -z "$extra" ] || { echo "libc 계열 아닌 외부 라이브러리($extra): $so" >&2; exit 1; }
-                    need=$(readelf -V "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -n1 || true)
-                    if [ -n "$need" ] && [ "$(printf '%s\n%s\n' "$need" "$limit" | sort -V | tail -n1)" != "$limit" ]; then
-                      echo "glibc $need 요구가 $limit 보다 높음: $so" >&2; exit 1
-                    fi
-                  done < "$tmp.list"
-                  cp "$w" "$out"/
-                  "$PY" -m wheel tags --platform-tag "$plat" --remove "$out/$(basename "$w")"
-                done
-                ;;
-            esac
-          }
           if [ "$ARM64" = true ]; then
-            repair auditwheel "$LINUX_PLAT" dist/wheels dist/plain/x86_64/*.whl
-            repair "$ARM64_REPAIR" "$ARM64_PLAT" dist/wheels-arm64 dist/plain/aarch64/*.whl
+            auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/x86_64/*.whl
+            "$PY" -m pip install --quiet --root-user-action=ignore "wheel==0.48.0"
+            "$PY" .workflows/scripts/retag_wheels.py --plat "$ARM64_PLAT" --out dist/wheels-arm64 dist/plain/aarch64/*.whl
             ls -l dist/wheels dist/wheels-arm64
           else
-            repair auditwheel "$LINUX_PLAT" dist/wheels dist/plain/*.whl
+            auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/*.whl
             ls -l dist/wheels
           fi
 

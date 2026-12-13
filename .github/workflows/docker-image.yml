@@ -230,12 +230,21 @@ jobs:
           if [ -n "$HOST" ] && curl -fsS --max-time 5 "http://$HOST/v2/" >/dev/null; then
             use=true
             ref=$(printf '%s/%s/%s:cache-%s' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
-            echo "from=type=registry,ref=$ref,registry.insecure=true" >> "$GITHUB_OUTPUT"
-            echo "to=type=registry,ref=$ref,mode=max,registry.insecure=true,ignore-error=true" >> "$GITHUB_OUTPUT"
-            echo "빌드 캐시: 레지스트리 $ref"
+            # 플랫폼마다 캐시를 나눠 뒤 빌드가 앞 캐시를 덮지 않게 한다(amd64 는 기존 ref 이름 그대로, arm64 는 `-arm64` 접미사)
+            for arch in amd64 arm64; do
+              r=$ref; [ "$arch" = arm64 ] && r="$ref-arm64"
+              echo "from_$arch=type=registry,ref=$r,registry.insecure=true" >> "$GITHUB_OUTPUT"
+              echo "to_$arch=type=registry,ref=$r,mode=max,registry.insecure=true,ignore-error=true" >> "$GITHUB_OUTPUT"
+            done
+            echo "빌드 캐시: 레지스트리 $ref(arm64 는 $ref-arm64)"
           else
-            echo "from=type=gha" >> "$GITHUB_OUTPUT"
-            echo "to=type=gha,mode=max" >> "$GITHUB_OUTPUT"
+            # gha: amd64 는 기존 scope(기본), arm64 는 scope=arm64
+            {
+              echo "from_amd64=type=gha"
+              echo "to_amd64=type=gha,mode=max"
+              echo "from_arm64=type=gha,scope=arm64"
+              echo "to_arm64=type=gha,scope=arm64,mode=max"
+            } >> "$GITHUB_OUTPUT"
             echo "빌드 캐시: gha(레지스트리 ${HOST:-미지정} 사용 안 함)"
           fi
           echo "registry=$use" >> "$GITHUB_OUTPUT"
@@ -320,8 +329,8 @@ jobs:
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
           tags: ${{ steps.checktags.outputs.amd64 }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ steps.cache.outputs.from }}
-          cache-to: ${{ steps.cache.outputs.to }}
+          cache-from: ${{ steps.cache.outputs.from_amd64 }}
+          cache-to: ${{ steps.cache.outputs.to_amd64 }}
 
       - id: build-arm64
         if: steps.plat.outputs.arm64 == 'true' && (steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true')
@@ -341,8 +350,8 @@ jobs:
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
           tags: ${{ steps.checktags.outputs.arm64 }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ steps.cache.outputs.from }}
-          cache-to: ${{ steps.cache.outputs.to }}
+          cache-from: ${{ steps.cache.outputs.from_arm64 }}
+          cache-to: ${{ steps.cache.outputs.to_arm64 }}
 
       - name: 태그 개수·비 root 실행 확인
         if: steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true'
@@ -402,7 +411,7 @@ jobs:
             ${{ inputs.build_args }}
           secrets: |
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
-          cache-from: ${{ steps.cache.outputs.from }}
+          cache-from: ${{ steps.cache.outputs.from_amd64 }}
 
       - name: 시험 단계 빌드(test_target, arm64)
         if: inputs.test_target != '' && steps.plat.outputs.arm64 == 'true' && steps.cache.outputs.skip != 'true'
@@ -420,7 +429,7 @@ jobs:
             ${{ inputs.build_args }}
           secrets: |
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
-          cache-from: ${{ steps.cache.outputs.from }}
+          cache-from: ${{ steps.cache.outputs.from_arm64 }}
 
       # 플랫폼이 둘이면 같은 빌드 캐시·같은 wheel 로 한 번에 올려 매니페스트 목록 하나로 만든다(docker push 는 목록을 못 만듦)
       - name: 태그 push(매니페스트 목록)
@@ -441,7 +450,9 @@ jobs:
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ steps.cache.outputs.from }}
+          cache-from: |
+            ${{ steps.cache.outputs.from_amd64 }}
+            ${{ steps.cache.outputs.from_arm64 }}
 
       - name: 태그 push
         if: inputs.push && steps.plat.outputs.multi != 'true'

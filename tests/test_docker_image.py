@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 TEXT = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "docker-image.yml").read_text(encoding="utf-8")
 
@@ -42,10 +47,52 @@ def test_cache_step_probes_registry_on_build_runner():
 
 def test_build_uses_selected_cache_everywhere():
     c = code()
-    # load 빌드 2 + test_target 빌드 2 + 매니페스트 목록 push 1
-    assert c.count("cache-from: ${{ steps.cache.outputs.from }}") == 5
-    # 캐시는 load 빌드(플랫폼마다)만 채운다
-    assert c.count("cache-to: ${{ steps.cache.outputs.to }}") == 2
+    assert "cache-from: ${{ steps.cache.outputs.from }}" not in c  # 플랫폼 구분 없는 캐시는 없다
+    # 플랫폼 빌드·test_target 은 자기 캐시에서 읽고, load 빌드만 자기 캐시에 쓴다
+    assert c.count("cache-from: ${{ steps.cache.outputs.from_amd64 }}") == 2
+    assert c.count("cache-from: ${{ steps.cache.outputs.from_arm64 }}") == 2
+    assert c.count("cache-to: ${{ steps.cache.outputs.to_amd64 }}") == 1
+    assert c.count("cache-to: ${{ steps.cache.outputs.to_arm64 }}") == 1
+    assert "steps.cache.outputs.to }}" not in c
+
+
+def test_cache_refs_are_split_per_platform_and_amd64_keeps_old_name():
+    s = step("cache")
+    # registry: amd64 는 기존 ref, arm64 는 접미사. gha: arm64 만 scope
+    assert 'r=$ref; [ "$arch" = arm64 ] && r="$ref-arm64"' in s
+    assert 'echo "from_amd64=type=gha"' in s and 'echo "from_arm64=type=gha,scope=arm64"' in s
+    assert 'echo "to_amd64=type=gha,mode=max"' in s and 'echo "to_arm64=type=gha,scope=arm64,mode=max"' in s
+    assert 'ref=$(printf \'%s/%s/%s:cache-%s\' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL"' in s
+
+
+def test_manifest_push_reads_both_platform_caches():
+    multi = next(p for p in re.split(r"^      - ", code(), flags=re.M)[1:] if "태그 push(매니페스트 목록)" in p.splitlines()[0])
+    assert "steps.cache.outputs.from_amd64" in multi and "steps.cache.outputs.from_arm64" in multi
+    assert "cache-to" not in multi
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash 필요")
+def test_cache_step_registry_refs_differ(tmp_path):
+    import http.server, threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+        def log_message(self, *a): pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    out = tmp_path / "out"; out.write_text("", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "GITHUB_OUTPUT": str(out), "HOST": f"127.0.0.1:{srv.server_address[1]}",
+           "REPO": "O/R", "CHANNEL": "dev", "IMAGE": "ghcr.io/o/App", "SKIP_CHECKS": "true"}
+    r = subprocess.run(["bash", "-c", run_block(step("cache"))], env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+    srv.shutdown()
+    assert r.returncode == 0, r.stderr
+    o = dict(l.split("=", 1) for l in out.read_text(encoding="utf-8").splitlines())
+    assert o["from_amd64"].endswith("/o/r/app:cache-dev,registry.insecure=true")  # 기존 이름
+    assert o["from_arm64"].endswith("/o/r/app:cache-dev-arm64,registry.insecure=true")
+    assert o["from_amd64"] != o["from_arm64"] and o["to_amd64"] != o["to_arm64"]
+    assert o["skip"] == "true"
 
 
 def test_push_false_skips_login_and_push():
@@ -64,13 +111,6 @@ def test_skip_checks_only_with_registry_cache():
 
 
 # --- platforms·wheel 아티팩트·러너 필수 ---
-
-import json
-import os
-import shutil
-import subprocess
-
-import pytest
 
 BASH = shutil.which("bash")
 

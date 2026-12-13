@@ -268,7 +268,7 @@ def test_wheels_new_inputs_and_concurrency_includes_stage():
     head = _on_block(WF)
     assert "default: all" in _input(head, "stage")
     assert "default: false" in _input(head, "linux_arm64")
-    assert "default: auditwheel" in _input(head, "linux_arm64_repair")
+    assert "linux_arm64_repair" not in head
     assert "default: manylinux_2_28_aarch64" in _input(head, "linux_arm64_platform_tag")
     group = re.search(r"^  group: (.*)$", TEXT, flags=re.M).group(1)
     assert "inputs.stage" in group and "inputs.channel" in group and "inputs.release_tag" in group
@@ -279,7 +279,11 @@ def test_build_calls_script_once_per_mode_with_arch_flags():
     assert '--out dist/plain --arch x86_64 --arch aarch64' in build
     assert build.count('--script "$BUILD_SCRIPT" --out dist/plain\n') == 1  # 끄면 지금처럼 한 CPU
     assert "dist/plain/x86_64/*.whl" in build and "dist/plain/aarch64/*.whl" in build
-    assert 'repair "$ARM64_REPAIR" "$ARM64_PLAT" dist/wheels-arm64' in build
+    assert '.workflows/scripts/retag_wheels.py --plat "$ARM64_PLAT" --out dist/wheels-arm64' in build
+    assert "wheel==0.48.0" in build
+    assert "--plat \"$ARM64_PLAT\" -w" not in build  # aarch64 는 auditwheel 로 repair 하지 않는다
+    # 보조 스크립트는 빌드가 끝난 뒤 받아 호출 저장소 빌드에 영향을 주지 않는다
+    assert build.index("--arch aarch64") < build.index("repository: E4-Actions/workflows")
 
 
 def test_symbol_check_uses_readelf_not_nm():
@@ -348,13 +352,13 @@ def test_check_inputs_resolves_arm64_container_with_separate_output_key():
 
 @pytest.mark.skipif(BASH is None, reason="bash 필요")
 @pytest.mark.parametrize(
-    ("stage", "repair", "ok"),
-    [("all", "auditwheel", True), ("build", "retag", True), ("finish", "auditwheel", True), ("x", "auditwheel", False), ("all", "tag", False)],
+    ("stage", "ok"),
+    [("all", True), ("build", True), ("finish", True), ("x", False), ("", False)],
 )
-def test_check_inputs_validates_stage_and_repair(tmp_path, stage, repair, ok):
+def test_check_inputs_validates_stage(tmp_path, stage, ok):
     step = next(s for s in steps(jobs()["check-inputs"]) if "name: 입력 검증" in s)
     env = {
-        "PATH": os.environ.get("PATH", ""), "STAGE": stage, "ARM64_REPAIR": repair, "REF": SHA,
+        "PATH": os.environ.get("PATH", ""), "STAGE": stage, "REF": SHA,
         "VERSION": "1.0.0", "CHANNEL": "release", "TAG": "v1.0.0",
     }
     r = subprocess.run([BASH, "-c", _run_block(step)], env=env, capture_output=True, text=True, encoding="utf-8", check=False)

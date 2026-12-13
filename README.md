@@ -28,6 +28,7 @@
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
+| `scripts/retag_wheels.py` | 교차 컴파일한 aarch64 wheel 에 manylinux 태그를 붙임. x86_64 auditwheel 이 aarch64 대상을 거부해 repair 대신 `readelf` 로 외부 라이브러리가 libc 계열뿐이고 glibc 요구가 태그 이하인지 확인한 뒤 `wheel tags` 로 태그만 바꾼다(`wheel==0.48.0`) |
 | `scripts/arm64_test.sh` | `python-wheels` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
@@ -139,7 +140,6 @@ jobs:
 | `stage` | | `all` | `all` 전부(지금 동작) · `build` 입력 검사·빌드·아티팩트 업로드만 · `finish` 같은 실행의 아티팩트로 시험·Release·배포. 동시 실행 묶음 이름에 포함돼 서로 기다리지 않는다 |
 | `linux_arm64` | | `false` | `true` 면 빌드 스크립트를 `--out dist/plain --arch x86_64 --arch aarch64` 로 한 번 불러 두 CPU wheel 을 만들고(`dist/plain/<arch>/*.whl`, 태그 `linux_<arch>`), `test-arm64` 잡을 더한다. 아티팩트 `wheels-Linux`(x86_64)·`wheels-Linux-arm64`, 개수·태그·심볼 검사도 CPU 별(`readelf`) |
 | `linux_arm64_container`·`linux_arm64_platform_tag` | | `quay.io/pypa/manylinux_2_28_aarch64`·`manylinux_2_28_aarch64` | aarch64 시험 컨테이너, aarch64 wheel 의 manylinux 태그 |
-| `linux_arm64_repair` | | `auditwheel` | aarch64 태그 정리 방식. `auditwheel`(`auditwheel repair --plat <태그>`) 또는 `retag`(auditwheel 이 거부할 때: 외부 공유 라이브러리가 libc 계열뿐이고 요구 glibc 가 태그 이하임을 `readelf` 로 확인한 뒤 `wheel tags` 로 태그만 바꿈). 빌드 잡의 "manylinux 태그 정리" 단계 하나라 바꾸기 쉽다 |
 | `linux_container`·`linux_python_dir`·`linux_platform_tag` | | manylinux_2_28 | Linux 빌드 컨테이너 |
 | `linux_container_mirror` | | 빈 값(호출 저장소 변수 `QUAY_MIRROR`) | quay.io 이미지를 거쳐 받을 pull-through 캐시 `host[:port]`. `check-inputs` 러너에서 `http://<주소>/v2/` 가 3초 안에 답하고 `runner_linux` 가 `runner_dist` 와 같을 때만 `quay.io/<경로>` → `<주소>/<경로>` 로 바꾼다(자체 호스팅 러너용, GitHub 러너로 넘어가면 원래 이름). 판정은 `scripts/linux_container.py` |
 | `release_python_version` | | `3.12` | Release 잡 파이썬 |
@@ -373,6 +373,8 @@ uv run --script scripts/create_dist_repo.py --owner <owner> --name X [--visibili
 | `timeout_minutes` | | 60 | |
 
 빠르게 내기: wheel 사슬과 병렬로 `push: false` 호출(`*-image-check`)이 빌드·검증하며 캐시를 채우고, wheel·check 성공 뒤 `push: true`·`skip_checks: true` 호출(`*-image`)이 같은 캐시로 다시 빌드해 올린다. 일회용 러너라 잡 사이에 빌드 결과를 못 넘겨 캐시 레지스트리가 필요하다.
+캐시는 플랫폼마다 따로 쓴다(amd64 는 기존 ref `…:cache-<channel>`, arm64 는 `…:cache-<channel>-arm64`, gha 는 arm64 만 `scope=arm64`). 뒤 플랫폼 빌드가 앞 캐시를 덮지 않으므로, `skip_checks` push 가 두 캐시에서 읽어 검증한 결과 그대로 올린다.
+**`skip_checks: true` push 호출은 앞 검사 호출과 빌드를 결정하는 입력이 모두 같아야 한다**: `ref`·`version`·`label`·`channel`·`image`·`context`·`target`·`build_args`·`platforms`·`wheels_artifact_*`(같은 실행의 같은 wheel). 하나라도 다르면 해당 층이 캐시에서 빠져 다시 빌드되고, 그 결과는 검증을 거치지 않은 이미지가 된다(예: push 호출만 다른 `build_args`·`label`). 캐시 ref 는 저장소·이미지·채널 단위라, 같은 채널에서 다른 판의 검사가 사이에 끼면 캐시가 그 판으로 덮일 수 있으므로 `needs` 로 검사→push 를 잇는다. `build_secret` 값은 캐시 키에 들어가지 않는다.
 보안: 캐시 레지스트리는 인증이 없어 클러스터 안 누구나 캐시를 덮어쓸 수 있다. 호출 `release.yml` 은 push·dispatch 전용이라 포크 PR 경로가 없어야 한다(포크 PR 에서 이 워크플로를 부르지 말 것). `vars.BUILD_CACHE` 는 재사용 워크플로 안에서도 호출 저장소의 변수다.
 
 secret: `build_secret`(선택, Dockerfile RUN 에만 노출), `registry_token`(기본 `github.token`). 태그: dev 는 `<label>`·`edge`, release 는 `v<version>`·`sha-<7자리>`, `latest` 는 없다.
