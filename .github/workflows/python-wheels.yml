@@ -4,6 +4,10 @@
 # dist_repo 를 주면 정식판 Release 를 공개 배포 저장소로 복사한다(빈 값이면 dist-* 잡 없음, 개발판은 복사 안 함).
 # dist_branch_files 를 주면 그 첨부를 배포 저장소 staging 에 쓰고 smoke 성공 뒤 main 으로 승격한다.
 # 배포 App 키·토큰은 호출자 훅이 도는 잡(test·release)에 두지 않고 별도 잡(check-inputs·dist-publish·dist-latest)에서만 쓴다.
+# linux_arm64 를 켜면 Linux wheel 을 x86_64·aarch64 로 함께 만들고(교차 빌드) aarch64 시험은 x86_64 러너에서
+# `docker run --platform linux/arm64` 로 돈다(JS 액션은 호스트, 시험 명령만 컨테이너 안). 호스트에 binfmt(qemu-user-static) 필요.
+# stage: all(전부) · build(입력 검사·빌드만) · finish(같은 실행의 아티팩트로 시험·Release·배포). 나눠 부르면 호출 쪽에서
+# build 를 먼저 부르고, 그 결과(wheel)로 이미지 빌드 등을 병행한 뒤 finish 를 부른다(같은 워크플로 실행 안이어야 아티팩트를 받는다).
 name: python-wheels
 
 on:
@@ -86,13 +90,29 @@ on:
         type: string
         default: ''
       runner_linux:
-        description: Linux 시험·Release 잡 러너 라벨
+        description: Linux 빌드·시험·Release 잡 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
       runner_windows:
-        description: Windows 빌드·시험 잡 러너 라벨
+        description: Windows 빌드·시험 잡 러너 라벨(필수)
         type: string
-        default: windows-latest
+        required: true
+      stage:
+        description: "all(전부, 기본) · build(입력 검사·빌드·아티팩트 업로드만) · finish(같은 실행의 아티팩트로 시험·Release·배포). 나눠 부르면 각각 다른 동시 실행 묶음을 쓴다"
+        type: string
+        default: all
+      linux_arm64:
+        description: "true 면 Linux wheel 을 aarch64 로도 만들고(빌드 스크립트에 --arch x86_64 --arch aarch64) linux/arm64 컨테이너에서 시험. 아티팩트 wheels-Linux-arm64"
+        type: boolean
+        default: false
+      linux_arm64_container:
+        description: aarch64 시험 컨테이너 이미지(linux_python_dir 가 있는 manylinux aarch64 이미지)
+        type: string
+        default: quay.io/pypa/manylinux_2_28_aarch64
+      linux_arm64_platform_tag:
+        description: aarch64 wheel 의 manylinux 태그(scripts/retag_wheels.py 가 readelf 확인 뒤 붙임. glibc 상한도 이 태그에서 읽음)
+        type: string
+        default: manylinux_2_28_aarch64
       linux_container:
         description: Linux 빌드 컨테이너 이미지(manylinux)
         type: string
@@ -134,9 +154,9 @@ on:
         type: string
         default: v1
       runner_dist:
-        description: "배포 복사(dist-publish)·latest 표시(dist-latest) 잡 러너 라벨. App 개인 키가 올라가므로 일회용 러너(GitHub 호스트 또는 ephemeral self-hosted) 권장"
+        description: "배포 복사(dist-publish)·latest 표시(dist-latest) 잡 러너 라벨(필수). App 개인 키가 올라가므로 일회용 러너 권장"
         type: string
-        default: ubuntu-latest
+        required: true
       build_timeout_minutes:
         type: number
         default: 30
@@ -160,7 +180,7 @@ permissions:
 
 # 같은 ref·채널의 실행이 겹치지 않게 차례로(진행 중 실행은 취소하지 않음)
 concurrency:
-  group: python-wheels-${{ inputs.channel }}-${{ inputs.release_tag }}
+  group: python-wheels-${{ inputs.stage }}-${{ inputs.channel }}-${{ inputs.release_tag }}
   cancel-in-progress: false
 
 jobs:
@@ -170,6 +190,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       linux_container: ${{ steps.container.outputs.linux_container }}
+      linux_arm64_container: ${{ steps.container-arm64.outputs.linux_arm64_container }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -194,8 +215,22 @@ jobs:
           python3 .workflows/scripts/linux_container.py --image "$IMAGE" --mirror "$MIRROR" $same \
             --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
+      - name: aarch64 시험 컨테이너 이름 결정
+        if: inputs.linux_arm64
+        id: container-arm64
+        env:
+          IMAGE: ${{ inputs.linux_arm64_container }}
+          MIRROR: ${{ inputs.linux_container_mirror || vars.QUAY_MIRROR }}
+          SAME_RUNNER: ${{ inputs.runner_linux == inputs.runner_dist }}
+        run: |
+          set -eu
+          same=; [ "$SAME_RUNNER" = true ] && same=--same-runner
+          python3 .workflows/scripts/linux_container.py --image "$IMAGE" --mirror "$MIRROR" $same \
+            --output-name linux_arm64_container --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
       - name: 입력 검증
         env:
+          STAGE: ${{ inputs.stage }}
           REF: ${{ inputs.ref }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
@@ -203,6 +238,7 @@ jobs:
         run: |
           set -eu
           fail() { echo "입력 오류: $1" >&2; exit 1; }
+          case "$STAGE" in all | build | finish) ;; *) fail "stage 는 all·build·finish: $STAGE" ;; esac
           printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || fail "ref 는 40자 커밋 sha 여야 함: $REF"
           case "$CHANNEL" in
             dev)
@@ -265,6 +301,7 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     needs: check-inputs
+    if: ${{ inputs.stage != 'finish' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
     strategy:
@@ -287,22 +324,26 @@ jobs:
       PY_VERSION: ${{ inputs.python_version }}
       LINUX_PY_DIR: ${{ inputs.linux_python_dir }}
       LINUX_PLAT: ${{ inputs.linux_platform_tag }}
+      ARM64: ${{ inputs.linux_arm64 }}
+      ARM64_PLAT: ${{ inputs.linux_arm64_platform_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
 
-      # Windows: setup-python + 러너 기본 MSVC(setuptools 가 vswhere 로 찾음)
-      - if: runner.os == 'Windows'
-        id: py
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ inputs.python_version }}
-
+      # Windows: uv 로 파이썬을 정한다(러너 이미지에 이미 있으면 받지 않음) + 러너 기본 MSVC(setuptools 가 vswhere 로 찾음)
       - if: runner.os == 'Windows'
         uses: astral-sh/setup-uv@v6
         with:
           version: ${{ inputs.uv_version }}
+
+      - if: runner.os == 'Windows'
+        id: py
+        shell: bash
+        run: |
+          set -eu
+          uv python install "$PY_VERSION"
+          echo "python-path=$(uv python find "$PY_VERSION")" >> "$GITHUB_OUTPUT"
 
       - name: wheel 빌드(Windows)
         if: runner.os == 'Windows'
@@ -322,26 +363,63 @@ jobs:
           set -eu
           export UV_PYTHON="$LINUX_PY_DIR/bin/python"
           "$UV_PYTHON" -m pip install --quiet --root-user-action=ignore "uv==$UV_VERSION"
-          "$LINUX_PY_DIR/bin/uv" run --script "$BUILD_SCRIPT" --out dist/plain
-          auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/*.whl
-          ls -l dist/wheels
+          if [ "$ARM64" = true ]; then
+            # 한 번 불러 두 CPU 를 만든다: dist/plain/<arch>/*.whl(플랫폼 태그 linux_<arch>)
+            "$LINUX_PY_DIR/bin/uv" run --script "$BUILD_SCRIPT" --out dist/plain --arch x86_64 --arch aarch64
+          else
+            "$LINUX_PY_DIR/bin/uv" run --script "$BUILD_SCRIPT" --out dist/plain
+          fi
 
-      # 빌드 스크립트의 검사 외 추가 검사: 심볼·디버그 섹션이 남지 않아야 함
-      - name: 심볼 테이블 검사(Linux)
+      # aarch64 태그 정리는 이 저장소의 scripts/retag_wheels.py 가 한다. 빌드가 끝난 뒤에 받아 호출 저장소의
+      # 빌드(판 계산·소스 검사)에 영향을 주지 않는다. x86_64 의 auditwheel 은 aarch64 대상을 거부한다
+      - name: 보조 스크립트 받기(aarch64)
+        if: runner.os == 'Linux' && inputs.linux_arm64
+        uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      # manylinux 태그 붙이기: x86_64 는 auditwheel repair, aarch64 는 readelf 로 확인한 뒤 태그만 바꿈(retag_wheels.py)
+      - name: manylinux 태그 정리(Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          PY="$LINUX_PY_DIR/bin/python"
+          if [ "$ARM64" = true ]; then
+            auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/x86_64/*.whl
+            "$PY" -m pip install --quiet --root-user-action=ignore "wheel==0.48.0"
+            "$PY" .workflows/scripts/retag_wheels.py --plat "$ARM64_PLAT" --out dist/wheels-arm64 dist/plain/aarch64/*.whl
+            ls -l dist/wheels dist/wheels-arm64
+          else
+            auditwheel repair --plat "$LINUX_PLAT" -w dist/wheels dist/plain/*.whl
+            ls -l dist/wheels
+          fi
+
+      # 빌드 스크립트의 검사 외 추가 검사: 심볼·디버그 섹션이 남지 않아야 함, ELF CPU 가 wheel 의 CPU 와 같아야 함
+      # CPU 와 무관하게 읽히는 readelf 만 쓴다(x86_64 의 nm·strip 은 aarch64 파일을 못 읽음)
+      - name: 심볼 테이블·CPU 검사(Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -eu
-          mkdir -p check
-          for w in dist/wheels/*.whl; do (cd check && "$LINUX_PY_DIR/bin/python" -m zipfile -e "../$w" .); done
-          find check -name '*.so' > so-list.txt
-          fail=0
-          while IFS= read -r so; do
-            if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
-            out=$(nm "$so" 2>&1 || true)
-            case "$out" in *"no symbols"*) ;; *) echo "nm 심볼 남음: $so" >&2; fail=1 ;; esac
-          done < so-list.txt
-          exit "$fail"
+          check_dir() {
+            dir=$1 machine=$2
+            rm -rf check; mkdir -p check
+            for w in "$dir"/*.whl; do (cd check && "$LINUX_PY_DIR/bin/python" -m zipfile -e "../$w" .); done
+            find check -name '*.so' > so-list.txt
+            [ -s so-list.txt ] || { echo "$dir 에 .so 가 없음" >&2; return 1; }
+            fail=0
+            while IFS= read -r so; do
+              if readelf -S "$so" | grep -qE '\.symtab|\.debug_'; then echo "심볼·디버그 섹션 남음: $so" >&2; fail=1; fi
+              if readelf --syms "$so" | grep -q "Symbol table '.symtab'"; then echo ".symtab 남음: $so" >&2; fail=1; fi
+              if ! readelf -h "$so" | grep -q "Machine:.*$machine"; then echo "CPU 가 $machine 아님: $so" >&2; fail=1; fi
+            done < so-list.txt
+            return "$fail"
+          }
+          check_dir dist/wheels "X86-64"
+          if [ "$ARM64" = true ]; then check_dir dist/wheels-arm64 "AArch64"; fi
 
       - name: wheel 수·태그·판 확인
         shell: bash
@@ -350,21 +428,30 @@ jobs:
         run: |
           set -eu
           shopt -s nullglob
-          wheels=(dist/wheels/*.whl)
-          printf '%s\n' "${wheels[@]}"
-          n=${#wheels[@]}
-          [ "$n" -eq "$WHEELS_PER_PLATFORM" ] || { echo "wheel 수 $n 개(기대 $WHEELS_PER_PLATFORM 개)" >&2; exit 1; }
           pytag="cp$(printf '%s' "$PY_VERSION" | tr -d .)"
-          for w in "${wheels[@]}"; do
-            base=$(basename "$w")
-            case "$base" in *"-$pytag-$pytag-"*) ;; *) echo "$pytag 태그 아님: $base" >&2; exit 1 ;; esac
-            if [ "$RUNNER_OS" = Linux ]; then
-              case "$base" in *"$LINUX_PLAT"*) ;; *) echo "$LINUX_PLAT 태그 아님: $base" >&2; exit 1 ;; esac
-            fi
-            # 파일 이름의 판(첫 `-` 와 둘째 `-` 사이)이 강제한 판과 같아야 함
-            got=$(printf '%s' "$base" | cut -d- -f2)
-            [ "$got" = "$VERSION" ] || { echo "wheel 판 $got 가 기대 $VERSION 와 다름: $base" >&2; exit 1; }
-          done
+          # <폴더> <기대 플랫폼 태그(빈 값이면 검사 안 함)>
+          check_dir() {
+            wheels=("$1"/*.whl)
+            printf '%s\n' "${wheels[@]}"
+            n=${#wheels[@]}
+            [ "$n" -eq "$WHEELS_PER_PLATFORM" ] || { echo "$1: wheel 수 $n 개(기대 $WHEELS_PER_PLATFORM 개)" >&2; exit 1; }
+            for w in "${wheels[@]}"; do
+              base=$(basename "$w")
+              case "$base" in *"-$pytag-$pytag-"*) ;; *) echo "$pytag 태그 아님: $base" >&2; exit 1 ;; esac
+              if [ -n "$2" ]; then
+                case "$base" in *"$2"*) ;; *) echo "$2 태그 아님: $base" >&2; exit 1 ;; esac
+              fi
+              # 파일 이름의 판(첫 `-` 와 둘째 `-` 사이)이 강제한 판과 같아야 함
+              got=$(printf '%s' "$base" | cut -d- -f2)
+              [ "$got" = "$VERSION" ] || { echo "wheel 판 $got 가 기대 $VERSION 와 다름: $base" >&2; exit 1; }
+            done
+          }
+          if [ "$RUNNER_OS" = Linux ]; then
+            check_dir dist/wheels "$LINUX_PLAT"
+            if [ "$ARM64" = true ]; then check_dir dist/wheels-arm64 "$ARM64_PLAT"; fi
+          else
+            check_dir dist/wheels ""
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -373,9 +460,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: 아티팩트 올리기(aarch64)
+        if: runner.os == 'Linux' && inputs.linux_arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-Linux-arm64
+          path: dist/wheels-arm64/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+  # stage=build 는 시험을 건너뛰고, stage=finish 는 build 가 건너뛰어졌어도(같은 실행의 아티팩트 사용) 돈다
   test:
     name: test (${{ matrix.os }})
-    needs: build
+    needs: [check-inputs, build]
+    if: ${{ !cancelled() && inputs.stage != 'build' && needs.check-inputs.result == 'success' && (inputs.stage == 'finish' || needs.build.result == 'success') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.test_timeout_minutes }}
     strategy:
@@ -412,6 +510,7 @@ jobs:
           path: all-wheels
 
       - id: py
+        if: runner.os != 'Windows'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python_version }}
@@ -419,6 +518,17 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: ${{ inputs.uv_version }}
+
+      # Windows: 러너 이미지에 이미 있으면 받지 않고 그 파이썬을 쓴다
+      - id: pyw
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          PY_VERSION: ${{ inputs.python_version }}
+        run: |
+          set -eu
+          uv python install "$PY_VERSION"
+          echo "python-path=$(uv python find "$PY_VERSION")" >> "$GITHUB_OUTPUT"
 
       - name: pre_build 훅
         if: inputs.pre_build != ''
@@ -432,7 +542,7 @@ jobs:
         shell: bash
         env:
           UV_PYTHON_DOWNLOADS: never
-          PYTHON_PATH: ${{ steps.py.outputs.python-path }}
+          PYTHON_PATH: ${{ steps.py.outputs.python-path || steps.pyw.outputs.python-path }}
           INSTALL_ARGS: ${{ inputs.install_args }}
         run: |
           set -eu
@@ -502,8 +612,83 @@ jobs:
           HOOK: ${{ inputs.post_install }}
         run: bash -c "$HOOK"
 
+  # aarch64 시험: 기존 test 잡과 나란히 돈다. 러너(x86_64)에서 checkout 등 JS 액션은 호스트에서 돌고,
+  # 시험 명령만 `docker run --platform linux/arm64` 안에서 돈다(잡 전체를 arm64 container 로 두면 x86_64 node 가 안 돎).
+  test-arm64:
+    name: test (linux-arm64)
+    needs: [check-inputs, build]
+    if: ${{ !cancelled() && inputs.linux_arm64 && inputs.stage != 'build' && needs.check-inputs.result == 'success' && (inputs.stage == 'finish' || needs.build.result == 'success') }}
+    runs-on: ${{ inputs.runner_linux }}
+    timeout-minutes: ${{ inputs.test_timeout_minutes }}
+    env:
+      ARM64_IMAGE: ${{ needs.check-inputs.outputs.linux_arm64_container }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      ALL_WHEELS_DIR: all-wheels
+      GH_TOKEN: ${{ secrets.private_token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-Linux-arm64
+          path: wheels
+
+      # 두 CPU·Windows wheel 모음(post_install 의 사용자 설치 경로 시험용)
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: all-wheels
+
+      # 에뮬레이션(binfmt)이 이 러너에서 실제로 되는지 짧게 확인한다. 안 되면 이유를 알리고 실패
+      - name: binfmt 확인(linux/arm64)
+        run: |
+          set -u
+          rc=0
+          out=$(docker run --rm --platform linux/arm64 --entrypoint uname "$ARM64_IMAGE" -m 2>&1) || rc=$?
+          if [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n1)" = aarch64 ]; then
+            echo "linux/arm64 컨테이너 실행 확인(uname -m=aarch64)"
+            exit 0
+          fi
+          echo "::error title=binfmt::linux/arm64 컨테이너를 실행하지 못함(종료 코드 $rc): $out"
+          echo "이유 후보: 이 러너 호스트에 qemu-user-static 이 없거나 binfmt_misc 에 qemu-aarch64 가 F 플래그로 등록되지 않음"
+          reg=/proc/sys/fs/binfmt_misc/qemu-aarch64
+          if [ -r "$reg" ]; then cat "$reg"; else echo "$reg 없음(이 러너에서 보이지 않거나 미등록)"; fi
+          exit 1
+
+      - name: aarch64 컨테이너에서 시험
+        env:
+          UV_VERSION: ${{ inputs.uv_version }}
+          PY_DIR: ${{ inputs.linux_python_dir }}
+          PACKAGES: ${{ inputs.packages }}
+          INSTALL_ARGS: ${{ inputs.install_args }}
+          MARKERS: ${{ inputs.pytest_marker_linux }}
+          EXTRA_FILES: ${{ inputs.pytest_extra_files }}
+          PRE_BUILD: ${{ inputs.pre_build }}
+          SMOKE_COMMAND: ${{ inputs.smoke_command }}
+          POST_INSTALL: ${{ inputs.post_install }}
+          GITHUB_WORKSPACE: /work
+        run: |
+          set -eu
+          docker run --rm --platform linux/arm64 -v "$PWD:/work" -w /work \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -e UV_VERSION -e PY_DIR -e PACKAGES -e INSTALL_ARGS -e MARKERS -e EXTRA_FILES \
+            -e PRE_BUILD -e SMOKE_COMMAND -e POST_INSTALL \
+            -e RELEASE_TAG -e ALL_WHEELS_DIR -e GH_TOKEN -e GITHUB_WORKSPACE \
+            --entrypoint bash "$ARM64_IMAGE" /work/.workflows/scripts/arm64_test.sh
+
   release:
-    needs: test
+    needs: [check-inputs, build, test, test-arm64]
+    if: ${{ !cancelled() && inputs.stage != 'build' && needs.check-inputs.result == 'success' && needs.test.result == 'success' && (needs.test-arm64.result == 'success' || needs.test-arm64.result == 'skipped') }}
     runs-on: ${{ inputs.runner_linux }}
     timeout-minutes: 10
     # Release 생성·파일 첨부
@@ -515,6 +700,7 @@ jobs:
       CHANNEL: ${{ inputs.channel }}
       SHA: ${{ inputs.ref }}
       WHEELS_PER_PLATFORM: ${{ inputs.wheels_per_platform }}
+      ARM64: ${{ inputs.linux_arm64 }}
       NOTES: ${{ inputs.release_notes }}
       WHEELS_DIR: wheels
       ASSET_DIR: assets
@@ -564,8 +750,11 @@ jobs:
           files=(wheels/*.whl)
           printf '%s\n' "${files[@]}"
           n=${#files[@]}
-          want=$((WHEELS_PER_PLATFORM * 2))
-          [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개)" >&2; exit 1; }
+          platforms=2
+          if [ "$ARM64" = true ]; then platforms=3; fi
+          want=$((WHEELS_PER_PLATFORM * platforms))
+          # stage=finish 로 부르면 build 호출과 같은 워크플로 실행이어야 아티팩트(wheels-*)를 받는다
+          [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개). stage=finish 면 build 단계를 같은 실행에서 먼저 불렀는지 확인" >&2; exit 1; }
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             notes="${NOTES:-Cython 확장 모듈 wheel(Windows·Linux)과 첨부 파일}"
             if [ "$CHANNEL" = dev ]; then

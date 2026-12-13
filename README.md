@@ -13,13 +13,14 @@
 - 호출 쪽 워크플로 안에서 이 저장소 파일을 `uses: ./` 로 부를 수 없으므로, 보조 스크립트가 필요한 재사용 워크플로
   (`prune-dev`·`cut-release`)는 `workflows_ref` 입력(기본 `v1`)으로 이 저장소를 `.workflows/` 에 받는다. 호출 쪽 `@` 값과 같게 맞춘다.
 - 재사용 워크플로의 `GITHUB_TOKEN` 권한은 호출 잡의 `permissions` 가 상한이다(낮출 수만 있음). 호출 쪽이 필요한 권한을 명시한다.
+  건너뛰는 잡의 선언까지 시작 전에 검사하므로, `python-wheels` 는 `stage: build` 로만 불러도 `contents: write` 를 준다(작으면 `startup_failure`).
 
 ## 구성
 
 | 경로 | 역할 |
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
-| `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻고, 실패하면 GitHub 러너로 대체 |
+| `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 실패 |
 | `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
 | `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
@@ -28,6 +29,8 @@
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
+| `scripts/retag_wheels.py` | 교차 컴파일한 aarch64 wheel 에 manylinux 태그를 붙임. x86_64 auditwheel 이 aarch64 대상을 거부해 repair 대신 `readelf` 로 외부 라이브러리가 libc 계열뿐이고 glibc 요구가 태그 이하인지 확인한 뒤 `wheel tags` 로 태그만 바꾼다(`wheel==0.48.0`) |
+| `scripts/arm64_test.sh` | `python-wheels` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
 | `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |
@@ -55,38 +58,35 @@
 ## actions/pick-runner
 
 `uses: E4-Actions/workflows/actions/pick-runner@v1`. 워크플로는 러너 라벨 대신 역할(`linux`·`linux-large`·`windows`·`windows-large`)만 쓰고,
-실제 라벨은 상태 주소가 답한다. 그래서 러너를 늘리거나 바꿔도 워크플로를 고치지 않는다. 주소가 비었거나 답이 없으면
-내장 기본 map 으로 GitHub 호스트 러너에서 돈다. 오프라인 self-hosted 러너로 보낸 job 은 실패하지 않고 오래 queued 로 남으므로,
-job 을 보내기 전에 이 action 으로 묻는다. GitHub 호스트 Linux·Windows 러너에서 돈다(bash·curl·`python3` 또는 `python`).
+실제 라벨은 상태 주소가 답한다. 그래서 러너를 늘리거나 바꿔도 워크플로를 고치지 않는다. **GitHub 호스트 러너로 대체하지 않는다**:
+조회가 실패하거나 네 역할 중 하나라도 없으면 `::error::` 로 이유를 밝히고 종료 코드 1 로 실패한다(출력 없음).
+오프라인 self-hosted 러너로 보낸 job 은 실패하지 않고 오래 queued 로 남으므로, job 을 보내기 전에 이 action 으로 묻는다.
+이 action 을 도는 job 은 bash·curl·`python3`(또는 `python`)가 있는 러너여야 한다.
 
 | 입력 | 기본 | 뜻 |
 |---|---|---|
-| `status_url` | 빈 값 | 역할 → 라벨 JSON 객체를 주는 주소(http·https). 비면 묻지 않고 기본 map |
+| `status_url` | 빈 값 | 역할 → 라벨 JSON 객체를 주는 주소(http·https). 비면 실패 |
 | `timeout` | `5` | 시도당 제한 시간(초, 양의 정수). 재시도 1회(대기 1초)를 합쳐 10초를 넘지 않게 5 이상은 4.5초로 줄인다 |
 
 | 출력 | 예 | 뜻 |
 |---|---|---|
-| `map` | `{"linux":"my-linux-small","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}` | 줄바꿈 없는 한 줄 JSON. 기본 map 의 역할을 모두 담는다 |
-| `source` | `cluster` | 응답 값을 하나라도 썼으면 `cluster`, 아니면 `fallback` |
+| `map` | `{"linux":"my-linux-small","linux-large":"my-linux-large","windows":"my-win","windows-large":"my-win-large"}` | 줄바꿈 없는 한 줄 JSON. 네 역할을 모두 담는다 |
+| `source` | `cluster` | 항상 `cluster`(실패하면 action 이 실패해 출력이 없다) |
 
-내장 기본 map: `{"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"}`.
+판정(하나라도 걸리면 실패):
 
-판정:
+1. curl 이 실패하면(시간 초과·연결 실패·DNS·4xx·5xx, 4096 바이트 초과)·`status_url` 이 비었으면 실패.
+2. 응답이 JSON 객체가 아니면 실패.
+3. 네 역할마다 응답 값이 라벨 패턴 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 에 맞는 문자열이어야 한다. 없거나 패턴 위반이면 실패(기본값을 섞지 않음).
+   응답에만 있는 그 밖의 역할은 버린다. 새 역할은 이 action 의 역할 목록(`ROLES`)에 먼저 더한다.
 
-1. curl 이 실패하면(시간 초과·연결 실패·DNS·4xx·5xx, 4096 바이트 초과) 기본 map, `source=fallback`.
-2. 응답이 JSON 객체가 아니면 기본 map, `fallback`.
-3. 기본 map 의 역할마다 응답 값이 라벨 패턴 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 에 맞는 문자열이면 그 값, 아니면(없음·패턴 위반) 기본값.
-   응답에만 있는 역할은 버린다(대체 경로에서 없는 역할이 되지 않게). 새 역할은 상태 쪽 역할표와 이 action 의 기본 map 에 함께 더한다.
-4. 응답 값을 하나도 못 썼으면 `fallback`, 하나라도 썼으면 `cluster`.
-
-`status_url` 이 있는데 `fallback` 이면 `::warning::` 주석을 남긴다(조용히 대체 경로로만 도는 상태를 드러냄). 결과는 step summary 에
-역할 → 라벨 표로 남는다. 입력은 `env` 로만 셸에 넘기고, 리다이렉트는 http·https 로 2번까지만 따른다.
+실패 이유는 `::error title=pick-runner::` 주석과 step summary 에 남는다. 성공하면 summary 에 역할 → 라벨 표가 남는다. 입력은 `env` 로만 셸에 넘기고, 리다이렉트는 http·https 로 2번까지만 따른다.
 재시도는 curl `--retry` 가 아니라 셸 반복이다(`--retry` 는 `Retry-After` 헤더만큼 기다려 10초 상한을 넘길 수 있음). 실패하면 종류와 상관없이 1초 뒤 한 번 더 시도한다.
 
 ```yaml
 jobs:
   runner:
-    runs-on: ubuntu-latest   # 고르는 job 자체는 늘 GitHub 호스트 러너
+    runs-on: ${{ vars.RUNNER_LIGHT }}   # 고르는 job 도 자체 러너(GitHub 러너 기본값을 두지 않음)
     timeout-minutes: 2
     outputs:
       map: ${{ steps.pick.outputs.map }}
@@ -111,7 +111,7 @@ jobs:
       runner_windows: ${{ fromJSON(needs.runner.outputs.map).windows }}
 ```
 
-남는 위험: 고른 직후 상태 쪽이 죽으면 그 run 은 queued 로 남는다(재실행). 공용 워크플로의 러너 입력 기본값은 그대로라 이 action 을 쓰지 않는 호출 쪽은 바뀌지 않는다.
+남는 위험: 고른 직후 상태 쪽이 죽으면 그 run 은 queued 로 남는다(재실행). 공용 워크플로(`python-wheels`·`docker-image`·`cut-release`·`prune-dev`·`pr-title`·`dist-smoke`)의 러너 입력은 필수라, 빠뜨리면 GitHub 러너로 조용히 넘어가지 않고 호출이 바로 실패한다.
 
 ## python-wheels
 
@@ -137,7 +137,10 @@ jobs:
 | `prepare_assets` | | | Release 잡 훅: 첨부 파일을 `$ASSET_DIR` 에 만듦 |
 | `attach_files` | | | wheel 외 첨부 파일(줄바꿈 구분) |
 | `release_notes` | | 기본 문구 | Release 본문 |
-| `runner_linux`·`runner_windows` | | `ubuntu-latest`·`windows-latest` | 러너 라벨 |
+| `runner_linux`·`runner_windows` | 예 | | 러너 라벨(GitHub 러너 기본값 없음) |
+| `stage` | | `all` | `all` 전부(지금 동작) · `build` 입력 검사·빌드·아티팩트 업로드만 · `finish` 같은 실행의 아티팩트로 시험·Release·배포. 동시 실행 묶음 이름에 포함돼 서로 기다리지 않는다 |
+| `linux_arm64` | | `false` | `true` 면 빌드 스크립트를 `--out dist/plain --arch x86_64 --arch aarch64` 로 한 번 불러 두 CPU wheel 을 만들고(`dist/plain/<arch>/*.whl`, 태그 `linux_<arch>`), `test-arm64` 잡을 더한다. 아티팩트 `wheels-Linux`(x86_64)·`wheels-Linux-arm64`, 개수·태그·심볼 검사도 CPU 별(`readelf`) |
+| `linux_arm64_container`·`linux_arm64_platform_tag` | | `quay.io/pypa/manylinux_2_28_aarch64`·`manylinux_2_28_aarch64` | aarch64 시험 컨테이너, aarch64 wheel 의 manylinux 태그 |
 | `linux_container`·`linux_python_dir`·`linux_platform_tag` | | manylinux_2_28 | Linux 빌드 컨테이너 |
 | `linux_container_mirror` | | 빈 값(호출 저장소 변수 `QUAY_MIRROR`) | quay.io 이미지를 거쳐 받을 pull-through 캐시 `host[:port]`. `check-inputs` 러너에서 `http://<주소>/v2/` 가 3초 안에 답하고 `runner_linux` 가 `runner_dist` 와 같을 때만 `quay.io/<경로>` → `<주소>/<경로>` 로 바꾼다(자체 호스팅 러너용, GitHub 러너로 넘어가면 원래 이름). 판정은 `scripts/linux_container.py` |
 | `release_python_version` | | `3.12` | Release 잡 파이썬 |
@@ -145,12 +148,56 @@ jobs:
 | `dist_expect` | `dist_repo` 가 있으면 | 빈 값 | 배포 첨부 이름 패턴(줄바꿈 구분 fnmatch, `SHA256SUMS` 제외) |
 | `dist_smoke` | `dist_branch_files` 가 있으면 | 빈 값 | 복사 뒤 로그인 없이 받아 보는 시험 명령(bash). 환경 변수 `DIST_TAG_URL`·`DIST_STAGING_URL`(staging 을 썼을 때만) |
 | `dist_branch_files` | | 빈 값 | 배포 저장소 main 에 둘 소스 Release 첨부(공백·줄바꿈 구분, 각 `<첨부>[=<브랜치 경로>]`). 아래 "main 브랜치 파일" 참고. 빈 값이면 브랜치를 건드리지 않음 |
-| `runner_dist` | | `ubuntu-latest` | 배포 복사·latest 표시 잡 러너. App 키가 올라가므로 일회용 러너(GitHub 호스트 또는 ephemeral self-hosted) 권장 |
+| `runner_dist` | 예 | | 배포 복사·latest 표시 잡 러너(GitHub 러너 기본값 없음). App 키가 올라가므로 일회용 러너 권장 |
 | `workflows_ref` | | `v1` | `publish_dist.py` 를 받을 이 저장소 ref(호출 쪽 `@` 값과 같게) |
 | `build_timeout_minutes`·`test_timeout_minutes` | | 30·25 | 잡 제한 시간 |
 
 secret: `private_token`(선택) → 훅의 `GH_TOKEN`. `dist_app_id`·`dist_app_private_key`(`dist_repo` 가 있으면 필수) → 배포 저장소 쓰기용 GitHub App, 아래 "공개 배포" 참고. 훅 환경 변수: `VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`(시험 잡), `RELEASE_TAG`·`WHEELS_DIR`·`ASSET_DIR`(Release 잡).
-출력은 없다(산출물은 Release 첨부와 `wheels-<OS>` artifact). Release 잡은 `contents: write` 를 쓰므로 호출 쪽에서 허용해야 한다.
+출력은 없다(산출물은 Release 첨부와 `wheels-<OS>` artifact, `linux_arm64` 면 `wheels-Linux-arm64` 도). Release 잡은 `contents: write` 를 쓰므로 호출 쪽에서 허용해야 한다.
+
+### ARM64 시험과 `stage`
+
+- aarch64 시험(`test-arm64`)은 기존 `test` 와 나란히 돈다. 러너(x86_64)에서 checkout·download-artifact 같은 JS 액션은 호스트에서 돌고, 시험 명령(`scripts/arm64_test.sh`)만
+  `docker run --platform linux/arm64`(이미지 `linux_arm64_container`) 안에서 돈다(잡 전체를 arm64 `container:` 로 두면 러너의 x86_64 node 가 안에서 돌지 않는다).
+  시작할 때 `uname -m` 으로 binfmt 에뮬레이션이 실제로 되는지 확인하고, 안 되면 이유(호스트에 `qemu-user-static` 이 없거나 `qemu-aarch64` 가 등록되지 않음)를 알리며 실패한다.
+  `pre_build`·`smoke_command`·`post_install`·pytest 는 같은 환경 변수(`VENV_PY`·`VENV_BIN`·`ALL_WHEELS_DIR`·`RELEASE_TAG`·`GH_TOKEN`)로 돈다.
+- Windows 빌드·시험은 `actions/setup-python` 대신 `uv python install <python_version>`(이미 있으면 받지 않음)과 `uv python find` 로 파이썬을 정한다.
+- `stage` 를 나눠 부르면 wheel 이 끝나는 대로 이미지 빌드를 병행할 수 있다. 같은 워크플로 실행 안에서 `build` → (`finish` ∥ `docker-image`) 순으로 `needs` 를 건다:
+
+```yaml
+jobs:
+  wheels-build:
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    with:           # build·finish 두 호출의 입력은 같아야 한다(ref·version·channel·release_tag 포함)
+      stage: build
+      linux_arm64: true
+      # ... ref·version·channel·release_tag·python_version·uv_version·build_script·packages·runner_* ...
+  wheels-finish:
+    needs: wheels-build
+    uses: E4-Actions/workflows/.github/workflows/python-wheels.yml@v1
+    with:
+      stage: finish
+      linux_arm64: true
+      # ... build 호출과 같은 입력 ...
+  image:
+    needs: wheels-build            # wheel 이 있으면 시험·Release 와 병행
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    with:
+      platforms: linux/amd64,linux/arm64
+      wheels_artifact_amd64: wheels-Linux
+      wheels_artifact_arm64: wheels-Linux-arm64
+      push: false                  # 검증만
+      # ... image·ref·version·label·channel·runner ...
+  image-push:
+    needs: [wheels-finish, image]  # 둘 다 통과한 뒤에만 태그를 올린다
+    uses: E4-Actions/workflows/.github/workflows/docker-image.yml@v1
+    with:
+      platforms: linux/amd64,linux/arm64
+      wheels_artifact_amd64: wheels-Linux
+      wheels_artifact_arm64: wheels-Linux-arm64
+      push: true
+      skip_checks: true
+```
 
 ## 공개 배포(`dist_repo`)
 
@@ -255,7 +302,7 @@ main 은 smoke 를 통과한 커밋으로만 옮긴다.
 7. App 은 Contents 쓰기만 있으면 된다(`.github/` 아래는 쓰지 않으므로 Workflows 권한 불필요). main·staging 을 막는 룰셋이 있으면 App 을 우회 대상에 넣는다.
 
 `dist-smoke.yml` 은 같은 단계를 단독 `workflow_dispatch`(입력 `dist_repo`·`tag`·`command`, 선택 `staging_sha`)로 돌려, 공개된 배포 Release 로 시험 배선을 미리 확인하는 용도다.
-python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호출은 `@v1` 고정이라 판이 어긋나서 python-wheels 는 인라인으로 둔다).
+입력 `runner_linux`·`runner_windows` 는 필수다(GitHub 러너 기본값 없음). python-wheels 의 `dist-smoke` 잡과 단계를 같게 유지한다(중첩 호출은 `@v1` 고정이라 판이 어긋나서 python-wheels 는 인라인으로 둔다).
 
 ### 배포 순서
 
@@ -314,20 +361,36 @@ uv run --script scripts/create_dist_repo.py --owner <owner> --name X [--visibili
 | `image` | 예 | | 레지스트리 포함 소문자 이미지 이름 |
 | `registry` | | `ghcr.io` | 로그인 주소 |
 | `context`·`target` | | `.`·`runtime` | 빌드 컨텍스트·올릴 단계 |
-| `test_target` | | 빈 값 | push 전 시험 단계 |
+| `test_target` | | 빈 값 | push 전 시험 단계(플랫폼마다) |
+| `platforms` | | `linux/amd64` | `linux/amd64` · `linux/arm64` · 둘(쉼표 구분). 플랫폼마다 따로 load·비 root 확인·`verify_command`·`test_target` 을 돌고, 둘이면 push 는 `build-push-action` 한 번으로 매니페스트 목록을 만든다(같은 캐시·같은 wheel). arm64 는 러너 호스트에 binfmt(`qemu-user-static`)가 있어야 하며 시작할 때 buildx 플랫폼 목록으로 확인하고 없으면 이유와 함께 실패. 단일 플랫폼은 지금처럼 load 한 이미지를 `docker push` |
+| `wheels_artifact_amd64`·`wheels_artifact_arm64` | | 빈 값 | 같은 워크플로 실행의 wheel 아티팩트 이름. 받아서 BuildKit named context `wheels` 로 넘긴다(아래 Dockerfile 계약) |
 | `build_args` | | | 추가 build-arg(줄바꿈 KEY=VALUE) |
 | `build_secret_id` | | `gh_token` | BuildKit secret 이름 |
-| `verify_command` | | | push 전 검증 훅(`IMAGE_TAG`·`IMAGE_TAGS`) |
+| `verify_command` | | | push 전 검증 훅(`IMAGE_TAG`·`IMAGE_TAGS`·`IMAGE_PLATFORM`). 플랫폼마다 한 번씩 돌고, 플랫폼이 둘이면 태그에 `-amd64`·`-arm64` 접미사가 붙은 로컬 태그다 |
 | `cache_registry` | | 빈 값(호출 저장소 변수 `BUILD_CACHE`) | buildx 캐시용 레지스트리 `host[:port]`(HTTP, 인증 없음). 빌드 잡 러너에서 `http://<주소>/v2/` 가 5초 안에 답하면 `type=registry,ref=<주소>/<저장소>:cache-<channel>,registry.insecure=true` 를 캐시로 쓰고, 아니면 `type=gha`. ref 는 소문자 |
 | `push` | | `true` | `false` 면 빌드·검증만 하고 올리지 않음(로그인 생략). 동시성 그룹이 `push`/`check` 로 갈려 두 호출이 서로 기다리지 않음 |
-| `skip_checks` | | `false` | `true` 면 `verify_command`·`test_target` 생략. 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돎 |
-| `runner`·`timeout_minutes` | | `ubuntu-latest`·60 | |
+| `skip_checks` | | `false` | `true` 면 `verify_command`·`test_target` 생략. 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돎. 플랫폼이 둘이면 적용될 때 load 빌드·비 root 확인도 건너뛰고 바로 push(단일 플랫폼은 load 한 이미지를 push 하므로 load 빌드는 항상 함) |
+| `runner` | 예 | | 러너 라벨(GitHub 러너 기본값 없음) |
+| `timeout_minutes` | | 60 | |
 
 빠르게 내기: wheel 사슬과 병렬로 `push: false` 호출(`*-image-check`)이 빌드·검증하며 캐시를 채우고, wheel·check 성공 뒤 `push: true`·`skip_checks: true` 호출(`*-image`)이 같은 캐시로 다시 빌드해 올린다. 일회용 러너라 잡 사이에 빌드 결과를 못 넘겨 캐시 레지스트리가 필요하다.
+캐시는 플랫폼마다 따로 쓴다(amd64 는 기존 ref `…:cache-<channel>`, arm64 는 `…:cache-<channel>-arm64`, gha 는 arm64 만 `scope=arm64`). 뒤 플랫폼 빌드가 앞 캐시를 덮지 않으므로, `skip_checks` push 가 두 캐시에서 읽어 검증한 결과 그대로 올린다.
+**`skip_checks: true` push 호출은 앞 검사 호출과 빌드를 결정하는 입력이 모두 같아야 한다**: `ref`·`version`·`label`·`channel`·`image`·`context`·`target`·`build_args`·`platforms`·`wheels_artifact_*`(같은 실행의 같은 wheel). 하나라도 다르면 해당 층이 캐시에서 빠져 다시 빌드되고, 그 결과는 검증을 거치지 않은 이미지가 된다(예: push 호출만 다른 `build_args`·`label`). 캐시 ref 는 저장소·이미지·채널 단위라, 같은 채널에서 다른 판의 검사가 사이에 끼면 캐시가 그 판으로 덮일 수 있으므로 `needs` 로 검사→push 를 잇는다. `build_secret` 값은 캐시 키에 들어가지 않는다.
 보안: 캐시 레지스트리는 인증이 없어 클러스터 안 누구나 캐시를 덮어쓸 수 있다. 호출 `release.yml` 은 push·dispatch 전용이라 포크 PR 경로가 없어야 한다(포크 PR 에서 이 워크플로를 부르지 말 것). `vars.BUILD_CACHE` 는 재사용 워크플로 안에서도 호출 저장소의 변수다.
 
 secret: `build_secret`(선택, Dockerfile RUN 에만 노출), `registry_token`(기본 `github.token`). 태그: dev 는 `<label>`·`edge`, release 는 `v<version>`·`sha-<7자리>`, `latest` 는 없다.
 호출 잡에 `packages: write` 가 있어야 한다. 출력은 없다.
+
+**Dockerfile 의 wheel 계약**: `wheels_artifact_*` 를 주면 BuildKit named context `wheels` 가 `<임시 폴더>/docker-wheels` 를 가리키고, 그 안은
+`amd64/*.whl`·`arm64/*.whl`(빌드하는 플랫폼만, 각 아티팩트의 wheel 파일이 그 폴더에 바로 놓임)이다. Dockerfile 은 `TARGETARCH` 로 자기 CPU 폴더만 고른다:
+
+```dockerfile
+FROM python:3.15-slim AS runtime
+ARG TARGETARCH
+RUN --mount=from=wheels,target=/wheels pip install /wheels/${TARGETARCH}/*.whl
+```
+
+`COPY --from=wheels ${TARGETARCH}/ /wheels/` 도 같다. `context`(소스 폴더)와 별개라 wheel 이 빌드 컨텍스트나 `.dockerignore` 에 영향을 주지 않는다.
 
 ## prune-dev
 
@@ -337,7 +400,8 @@ secret: `build_secret`(선택, Dockerfile RUN 에만 노출), `registry_token`(�
 | `dry_run` | `true` | 지울 목록만 출력(실제 삭제는 `false` 명시) |
 | `image` | 빈 값 | 이미지 판도 정리할 때 `<레지스트리>/<소유자>/<이름>` |
 | `owner_type` | `orgs` | 이미지 소유자 종류(`orgs`·`users`) |
-| `runner`·`workflows_ref` | `ubuntu-latest`·`v1` | |
+| `runner` | 필수 | 러너 라벨(GitHub 러너 기본값 없음) |
+| `workflows_ref` | `v1` | |
 
 secret: `token`(선택, 기본 `github.token`). 호출 잡에 `contents: write`·`packages: write`. 출력은 없다(계획은 step summary).
 가드: 개발판 이름만 후보, Release 는 `prerelease` 인 것만, 이미지 판은 태그에 `v*`·`sha-*`·`edge` 가 하나라도 있거나 태그가 없으면 유지.
@@ -349,7 +413,8 @@ secret: `token`(선택, 기본 `github.token`). 호출 잡에 `contents: write`�
 |---|---|---|
 | `dry_run` | `true` | 태그 없이 다음 판만 출력 |
 | `branch` | `main` | 기준 브랜치 |
-| `runner`·`workflows_ref` | `ubuntu-latest`·`v1` | |
+| `runner` | 필수 | 러너 라벨(GitHub 러너 기본값 없음) |
+| `workflows_ref` | `v1` | |
 
 | 출력 | 뜻 |
 |---|---|
@@ -361,7 +426,7 @@ HEAD 가 이미 정식 태그면 오류. 호출 쪽은 이 출력을 `python-whe
 
 ## pr-title
 
-입력 `title`(기본: 호출 쪽 PR 제목), `runner`. 출력 없음. 제목이 Conventional Commits 가 아니거나 100자를 넘으면 실패한다.
+입력 `title`(기본: 호출 쪽 PR 제목), `runner`(필수, GitHub 러너 기본값 없음). 출력 없음. 제목이 Conventional Commits 가 아니거나 100자를 넘으면 실패한다.
 
 ## 개발
 

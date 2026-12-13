@@ -26,12 +26,6 @@ pick_runner = importlib.util.module_from_spec(spec)
 sys.modules["pick_runner_tool"] = pick_runner
 spec.loader.exec_module(pick_runner)
 
-DEFAULT = {
-    "linux": "ubuntu-latest",
-    "linux-large": "ubuntu-latest",
-    "windows": "windows-latest",
-    "windows-large": "windows-latest",
-}
 CLUSTER = {
     "linux": "my-linux-small",
     "linux-large": "my-linux-large",
@@ -40,9 +34,9 @@ CLUSTER = {
 }
 
 
-def run_cli(tmp_path: Path, capsys, body: bytes | None, curl_exit: str, url_set: bool):
-    """CLI 를 실행해 (GITHUB_OUTPUT 키값, 요약 내용, stdout 줄들) 을 돌려준다."""
-    args = ["--curl-exit", curl_exit, "--url-set" if url_set else "--no-url"]
+def run_cli(tmp_path: Path, capsys, body: bytes | None, curl_exit: str):
+    """CLI 를 실행해 (종료 코드, GITHUB_OUTPUT 키값, 요약 내용, stdout 줄들) 을 돌려준다."""
+    args = ["--curl-exit", curl_exit]
     if body is not None:
         body_file = tmp_path / "body"
         body_file.write_bytes(body)
@@ -52,96 +46,97 @@ def run_cli(tmp_path: Path, capsys, body: bytes | None, curl_exit: str, url_set:
     out_file = tmp_path / "out"
     summary_file = tmp_path / "summary"
     args += ["--github-output", str(out_file), "--summary", str(summary_file)]
-    assert pick_runner.main(args) == 0
-    outputs = dict(
-        line.split("=", 1) for line in out_file.read_text("utf-8").splitlines()
-    )
+    code = pick_runner.main(args)
+    outputs = {}
+    if out_file.exists():
+        outputs = dict(
+            line.split("=", 1) for line in out_file.read_text("utf-8").splitlines()
+        )
     return (
+        code,
         outputs,
         summary_file.read_text("utf-8"),
         capsys.readouterr().out.splitlines(),
     )
 
 
+def test_resolve_ok_drops_unknown_roles():
+    outcome = pick_runner.resolve(json.dumps({**CLUSTER, "gpu": "my-gpu"}).encode())
+    assert outcome["ok"] is True
+    assert outcome["map"] == CLUSTER
+
+
 @pytest.mark.parametrize(
-    ("body", "expected_map", "source"),
+    "body",
     [
-        (json.dumps(CLUSTER).encode(), CLUSTER, "cluster"),
-        # 모르는 역할(응답에 없음)은 기본값, 응답에만 있는 역할은 버린다
-        (
-            b'{"linux":"my-linux-small","gpu":"my-gpu"}',
-            {**DEFAULT, "linux": "my-linux-small"},
-            "cluster",
-        ),
-        # 패턴에 어긋난 값(공백·식 주입·너무 긺·숫자)은 기본값
-        (
-            json.dumps(
-                {"linux": "arc linux", "linux-large": "${{ x }}", "windows": "a" * 65}
-            ).encode(),
-            DEFAULT,
-            "fallback",
-        ),
-        (b'{"linux": 3, "windows": "-bad"}', DEFAULT, "fallback"),
-        (
-            b'{"linux":"a' + b"b" * 63 + b'"}',
-            {**DEFAULT, "linux": "a" + "b" * 63},
-            "cluster",
-        ),
-        (b"[]", DEFAULT, "fallback"),
-        (b"not json", DEFAULT, "fallback"),
-        (b"\xff\xfe", DEFAULT, "fallback"),
-        (b"{}", DEFAULT, "fallback"),
-        (
-            b'{"linux":"my-linux-small","pad":"' + b"x" * 4096 + b'"}',
-            DEFAULT,
-            "fallback",
-        ),
+        # 일부 역할 누락(기본값을 섞지 않는다)
+        b'{"linux":"my-linux-small","gpu":"my-gpu"}',
+        json.dumps({k: v for k, v in CLUSTER.items() if k != "windows-large"}).encode(),
+        # 패턴에 어긋난 값(공백·식 주입·너무 긺·숫자)
+        json.dumps({**CLUSTER, "linux": "arc linux"}).encode(),
+        json.dumps({**CLUSTER, "linux-large": "${{ x }}"}).encode(),
+        json.dumps({**CLUSTER, "windows": "a" * 65}).encode(),
+        json.dumps({**CLUSTER, "windows": 3}).encode(),
+        json.dumps({**CLUSTER, "windows": "-bad"}).encode(),
+        b"[]",
+        b"not json",
+        b"\xff\xfe",
+        b"{}",
+        json.dumps({**CLUSTER, "pad": "x" * 4096}).encode(),
     ],
 )
-def test_resolve(body, expected_map, source):
+def test_resolve_fails_without_defaults(body):
     outcome = pick_runner.resolve(body)
-    assert outcome["map"] == expected_map
-    assert outcome["source"] == source
+    assert outcome["ok"] is False
+    assert outcome["map"] == {}
+    assert outcome["reason"]
+    assert "ubuntu-latest" not in json.dumps(outcome)
+
+
+def test_resolve_none_body_fails():
+    assert pick_runner.resolve(None)["ok"] is False
+
+
+def test_label_at_limit_is_accepted():
+    label = "a" + "b" * 63
+    assert pick_runner.resolve(json.dumps({**CLUSTER, "linux": label}).encode())["ok"]
 
 
 def test_body_at_limit_is_accepted():
-    body = b'{"linux":"my-linux-small"}'
+    body = json.dumps(CLUSTER).encode()
     body += b" " * (4096 - len(body))
-    assert pick_runner.resolve(body)["source"] == "cluster"
+    assert pick_runner.resolve(body)["ok"] is True
 
 
 def test_cli_cluster_writes_one_line_map_and_table(tmp_path, capsys):
-    outputs, summary, stdout = run_cli(
-        tmp_path, capsys, json.dumps(CLUSTER).encode(), "0", True
+    code, outputs, summary, stdout = run_cli(
+        tmp_path, capsys, json.dumps(CLUSTER).encode(), "0"
     )
-    assert outputs["source"] == "cluster"
+    assert code == 0
     assert json.loads(outputs["map"]) == CLUSTER
     assert "\n" not in outputs["map"]
     assert "| linux | `my-linux-small` |" in summary
-    assert not any(line.startswith("::warning") for line in stdout)
+    assert not any(line.startswith("::") for line in stdout)
 
 
-def test_cli_curl_failure_warns_and_falls_back(tmp_path, capsys):
-    # curl 이 실패하면(28 = 시간 초과) 파일에 남은 조각이 있어도 읽지 않는다
-    outputs, _, stdout = run_cli(
-        tmp_path, capsys, json.dumps(CLUSTER).encode(), "28", True
+@pytest.mark.parametrize(
+    ("body", "curl_exit", "reason"),
+    [
+        (json.dumps(CLUSTER).encode(), "28", "curl 종료 코드 28"),  # 조각이 남아도 읽지 않음
+        (None, "skip", "status_url 없음"),
+        (b"<html>", "0", "JSON 이 아님"),
+        (b'{"linux":"my-linux-small"}', "0", "역할 누락"),
+    ],
+)
+def test_cli_failure_exits_nonzero_with_reason(tmp_path, capsys, body, curl_exit, reason):
+    code, outputs, summary, stdout = run_cli(tmp_path, capsys, body, curl_exit)
+    assert code == 1
+    assert "map" not in outputs
+    assert reason in summary
+    assert any(
+        line.startswith("::error title=pick-runner::") and reason in line
+        for line in stdout
     )
-    assert outputs["source"] == "fallback"
-    assert json.loads(outputs["map"]) == DEFAULT
-    assert any(line.startswith("::warning") for line in stdout)
-
-
-def test_cli_without_url_falls_back_silently(tmp_path, capsys):
-    outputs, _, stdout = run_cli(tmp_path, capsys, None, "skip", False)
-    assert outputs["source"] == "fallback"
-    assert json.loads(outputs["map"]) == DEFAULT
-    assert not any(line.startswith("::warning") for line in stdout)
-
-
-def test_cli_invalid_body_with_url_warns(tmp_path, capsys):
-    outputs, _, stdout = run_cli(tmp_path, capsys, b"<html>", "0", True)
-    assert outputs["source"] == "fallback"
-    assert any(line.startswith("::warning") for line in stdout)
 
 
 # --- 셸 경로(action.yml 의 run 스크립트를 GitHub 의 bash 호출 방식 그대로 실행) ---
@@ -177,7 +172,7 @@ def server():
     srv.shutdown()
 
 
-def run_action(tmp_path: Path, url: str, timeout: str = "5"):
+def run_action(tmp_path: Path, url: str, timeout: str = "5", expect: int = 0):
     """(GITHUB_OUTPUT 키값, stdout, 걸린 초)."""
     out = tmp_path / "out"
     out.write_text("", encoding="utf-8")
@@ -201,7 +196,7 @@ def run_action(tmp_path: Path, url: str, timeout: str = "5"):
         check=False,
     )
     elapsed = time.monotonic() - start
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == expect, proc.stderr
     assert not list(tmp_path.glob("pick-runner-*")), "응답 임시 파일이 남음"
     outputs = dict(line.split("=", 1) for line in out.read_text("utf-8").splitlines())
     return outputs, proc.stdout, elapsed
@@ -210,32 +205,35 @@ def run_action(tmp_path: Path, url: str, timeout: str = "5"):
 needs_shell = pytest.mark.skipif(
     not (shutil.which("bash") and shutil.which("curl")), reason="bash·curl 필요"
 )
-PARTIAL = {**DEFAULT, "linux": "my-linux-small"}
+SERVER_MAP = {
+    "linux": "my-linux-small",
+    "linux-large": "my-linux-large",
+    "windows": "my-win",
+    "windows-large": "my-win-large",
+}
 
 
 @needs_shell
 def test_shell_cluster(tmp_path, server):
     outputs, stdout, _ = run_action(tmp_path, f"{server}/runners")
-    assert (json.loads(outputs["map"]), outputs["source"]) == (PARTIAL, "cluster")
-    assert "::warning" not in stdout
+    assert json.loads(outputs["map"]) == SERVER_MAP
+    assert "::" not in stdout
 
 
 @needs_shell
 @pytest.mark.parametrize(
     ("path", "max_sec"),
     [
-        (
-            "/retry-after",
-            3,
-        ),  # 503 + Retry-After: 20 이어도 기다리지 않음(시도 2회 + 1초)
+        ("/retry-after", 3),  # 503 + Retry-After: 20 이어도 기다리지 않음(시도 2회 + 1초)
         ("/big", 3),  # 4KB 초과(curl 63)
         ("/missing", 3),  # 404
+        ("/partial", 3),  # 일부 역할 누락
     ],
 )
-def test_shell_failures_fall_back_fast_with_warning(tmp_path, server, path, max_sec):
-    outputs, stdout, elapsed = run_action(tmp_path, f"{server}{path}")
-    assert (json.loads(outputs["map"]), outputs["source"]) == (DEFAULT, "fallback")
-    assert "::warning title=pick-runner::" in stdout
+def test_shell_failures_fail_fast_with_error(tmp_path, server, path, max_sec):
+    outputs, stdout, elapsed = run_action(tmp_path, f"{server}{path}", expect=1)
+    assert "map" not in outputs
+    assert "::error title=pick-runner::" in stdout
     assert elapsed < max_sec
 
 
@@ -248,8 +246,8 @@ def test_shell_failures_fall_back_fast_with_warning(tmp_path, server, path, max_
     ],
 )
 def test_shell_timeout_bounds_total_time(tmp_path, server, timeout, low, high):
-    outputs, stdout, elapsed = run_action(tmp_path, f"{server}/slow", timeout)
-    assert outputs["source"] == "fallback"
+    outputs, stdout, elapsed = run_action(tmp_path, f"{server}/slow", timeout, expect=1)
+    assert "map" not in outputs
     assert low < elapsed < high
     assert "timeout 은" not in stdout
 
@@ -258,14 +256,14 @@ def test_shell_timeout_bounds_total_time(tmp_path, server, timeout, low, high):
 @pytest.mark.parametrize("timeout", ["1.5", "0", ""])
 def test_shell_invalid_timeout_warns(tmp_path, server, timeout):
     # 곧바로 실패하는 주소로 돌려 경고만 본다(시간 상한은 위 시험이 본다)
-    outputs, stdout, _ = run_action(tmp_path, f"{server}/missing", timeout)
-    assert outputs["source"] == "fallback"
+    outputs, stdout, _ = run_action(tmp_path, f"{server}/missing", timeout, expect=1)
+    assert "map" not in outputs
     assert "::warning title=pick-runner::timeout 은" in stdout
 
 
 @needs_shell
-def test_shell_empty_url_is_silent(tmp_path):
-    outputs, stdout, elapsed = run_action(tmp_path, "")
-    assert (json.loads(outputs["map"]), outputs["source"]) == (DEFAULT, "fallback")
-    assert "::warning" not in stdout
+def test_shell_empty_url_fails_fast(tmp_path):
+    outputs, stdout, elapsed = run_action(tmp_path, "", expect=1)
+    assert "map" not in outputs
+    assert "status_url 없음" in stdout
     assert elapsed < 2

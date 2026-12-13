@@ -25,13 +25,13 @@ on:
         type: string
         default: ''
       runner_linux:
-        description: Linux 러너 라벨
+        description: Linux 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
       runner_windows:
-        description: Windows 러너 라벨
+        description: Windows 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: windows-latest
+        required: true
   workflow_dispatch:
     inputs:
       dist_repo:
@@ -51,13 +51,13 @@ on:
         type: string
         default: ''
       runner_linux:
-        description: Linux 러너 라벨
+        description: Linux 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
       runner_windows:
-        description: Windows 러너 라벨
+        description: Windows 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: windows-latest
+        required: true
 
 permissions: {}
 

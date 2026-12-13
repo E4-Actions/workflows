@@ -9,7 +9,7 @@ Docker 의 --registry-mirror 는 Docker Hub 에만 적용돼, 다른 레지스�
 - 이 잡의 러너와 빌드 잡의 러너가 같은 라벨(`--same-runner`): 접속 확인이 빌드 러너 기준이 되게.
 - 이 러너에서 `http://<미러>/v2/` 가 제한 시간 안에 답함(GitHub 호스팅 러너로 넘어간 경우 클러스터 주소가 안 보여 원래 이름).
 
-출력: stdout 한 줄 JSON(`image`·`mirrored`·`reason`), `--github-output` 이면 `linux_container=` 줄,
+출력: stdout 한 줄 JSON(`image`·`mirrored`·`reason`), `--github-output` 이면 `linux_container=`(`--output-name` 으로 바꿈) 줄,
 `--summary` 이면 한 줄 설명.
 
 예: python3 linux_container.py --image quay.io/pypa/manylinux_2_28_x86_64 --mirror cache.local:5000 --same-runner
@@ -95,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="이 잡과 빌드 잡의 러너 라벨이 같음",
     )
+    parser.add_argument(
+        "--output-name",
+        default="linux_container",
+        help="`--github-output` 에 쓸 키 이름(기본 linux_container)",
+    )
     parser.add_argument("--timeout", type=float, default=3.0, help="접속 확인 제한(초)")
     parser.add_argument("--github-output", type=Path, help="GITHUB_OUTPUT 파일")
     parser.add_argument("--summary", type=Path, help="GITHUB_STEP_SUMMARY 파일")
@@ -113,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         lambda m: probe(m, args.timeout),
     )
     if args.github_output:
-        append(args.github_output, f"linux_container={outcome['image']}\n")
+        append(args.github_output, f"{args.output_name}={outcome['image']}\n")
     if args.summary:
         append(
             args.summary,

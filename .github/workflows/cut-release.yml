@@ -17,9 +17,9 @@ on:
         type: string
         default: main
       runner:
-        description: 러너 라벨
+        description: 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
       workflows_ref:
         description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
         type: string

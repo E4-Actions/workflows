@@ -1,8 +1,8 @@
 name: pick-runner
-description: 러너 상태 주소에 역할 → 러너 라벨 map 을 묻고, 실패하면 GitHub 러너 기본 map 으로 대체한다. bash·curl·python3(또는 python) 이 있는 러너(GitHub 호스트 Linux·Windows)에서 돈다.
+description: 러너 상태 주소에 역할 → 러너 라벨 map 을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 이유와 함께 실패한다. bash·curl·python3(또는 python) 이 있는 러너(GitHub 호스트 Linux·Windows)에서 돈다.
 inputs:
   status_url:
-    description: 역할 → 라벨 JSON 을 주는 주소(http·https). 비면 묻지 않고 기본 map 을 쓴다
+    description: 역할 → 라벨 JSON 을 주는 주소(http·https). 비면 실패한다
     required: false
     default: ""
   timeout:
@@ -11,10 +11,10 @@ inputs:
     default: "5"
 outputs:
   map:
-    description: '한 줄 JSON(예 {"linux":"ubuntu-latest","linux-large":"ubuntu-latest","windows":"windows-latest","windows-large":"windows-latest"})'
+    description: '한 줄 JSON(역할 linux·linux-large·windows·windows-large → 라벨)'
     value: ${{ steps.pick.outputs.map }}
   source:
-    description: cluster(응답 값을 하나라도 씀) 또는 fallback(기본 map)
+    description: 항상 cluster(실패하면 이 액션이 실패해 출력이 없다)
     value: ${{ steps.pick.outputs.source }}
 runs:
   using: composite
@@ -29,11 +29,9 @@ runs:
         # Windows 러너는 python3 가 없거나 스토어 안내 껍데기일 수 있어 실제로 실행되는 쪽을 고른다.
         py=python3
         if ! python3 -c '' >/dev/null 2>&1; then py=python; fi
-        url_flag=--no-url
         curl_exit=skip
         body="${RUNNER_TEMP:-/tmp}/pick-runner-$$.body"
         if [ -n "$STATUS_URL" ]; then
-          url_flag=--url-set
           case "$TIMEOUT" in
             [1-4]) per_try="$TIMEOUT" ;;
             *[!0-9]* | "" | 0) echo "::warning title=pick-runner::timeout 은 양의 정수여야 한다: 4.5초로 쓴다"; per_try=4.5 ;;
@@ -51,7 +49,7 @@ runs:
           done
         fi
         rc=0
-        "$py" "$GITHUB_ACTION_PATH/pick_runner.py" --body "$body" --curl-exit "$curl_exit" "$url_flag" \
+        "$py" "$GITHUB_ACTION_PATH/pick_runner.py" --body "$body" --curl-exit "$curl_exit" \
           --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" || rc=$?
         rm -f "$body"
         exit "$rc"

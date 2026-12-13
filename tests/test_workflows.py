@@ -35,7 +35,7 @@ def steps(job: str) -> list[str]:
 
 def test_jobs_with_caller_hooks_have_no_dist_secrets():
     j = jobs()
-    for name in ("build", "test", "release"):
+    for name in ("build", "test", "test-arm64", "release"):
         for mark in SECRET_MARKS + ("secrets.dist",):
             assert mark not in j[name], f"{name} 잡에 {mark}"
         assert "dist_repo" not in j[name], f"{name} 잡이 dist_repo 를 다룸"
@@ -44,7 +44,7 @@ def test_jobs_with_caller_hooks_have_no_dist_secrets():
 def test_hook_jobs_are_the_ones_running_caller_hooks():
     j = jobs()
     hooks = [n for n, body in j.items() if "inputs.pre_build" in body or "inputs.prepare_assets" in body or "inputs.post_install" in body or "inputs.smoke_command" in body]
-    assert set(hooks) <= {"test", "release"}
+    assert set(hooks) <= {"test", "test-arm64", "release"}
     assert hooks, "훅 잡을 못 찾음"
 
 
@@ -234,3 +234,168 @@ def test_dist_smoke_input_check_accepts_empty_or_full_sha(tmp_path, sha, ok):
         encoding="utf-8", errors="replace", timeout=30, check=False,
     )
     assert (result.returncode == 0) is ok, result.stderr
+
+
+# --- linux_arm64·stage·러너 필수 ---
+
+WF_DIR = WF.parent
+CALLABLE = ("python-wheels", "docker-image", "cut-release", "prune-dev", "pr-title", "dist-smoke")
+
+
+def _on_block(path: Path) -> str:
+    return path.read_text(encoding="utf-8").split("\njobs:\n", 1)[0]
+
+
+def _input(text: str, name: str) -> str:
+    m = re.search(rf"^      {name}:\n((?:        .*\n)+)", text, flags=re.M)
+    assert m, name
+    return m.group(1)
+
+
+@pytest.mark.parametrize("name", CALLABLE)
+def test_reusable_workflows_require_runner_inputs_without_github_default(name):
+    text = _on_block(WF_DIR / f"{name}.yml")
+    names = [n for n in re.findall(r"^      (runner[a-z_]*):\n", text, flags=re.M)]
+    assert names, name
+    for n in set(names):
+        for block in re.findall(rf"^      {n}:\n((?:        .*\n)+)", text, flags=re.M):
+            assert "required: true" in block and "default" not in block, (name, n)
+    body = code((WF_DIR / f"{name}.yml").read_text(encoding="utf-8"))
+    assert not re.search(r"default: (ubuntu|windows|macos)-", body), name
+
+
+def test_wheels_new_inputs_and_concurrency_includes_stage():
+    head = _on_block(WF)
+    assert "default: all" in _input(head, "stage")
+    assert "default: false" in _input(head, "linux_arm64")
+    assert "linux_arm64_repair" not in head
+    assert "default: manylinux_2_28_aarch64" in _input(head, "linux_arm64_platform_tag")
+    group = re.search(r"^  group: (.*)$", TEXT, flags=re.M).group(1)
+    assert "inputs.stage" in group and "inputs.channel" in group and "inputs.release_tag" in group
+
+
+def test_build_calls_script_once_per_mode_with_arch_flags():
+    build = code(jobs()["build"])
+    assert '--out dist/plain --arch x86_64 --arch aarch64' in build
+    assert build.count('--script "$BUILD_SCRIPT" --out dist/plain\n') == 1  # 끄면 지금처럼 한 CPU
+    assert "dist/plain/x86_64/*.whl" in build and "dist/plain/aarch64/*.whl" in build
+    assert '.workflows/scripts/retag_wheels.py --plat "$ARM64_PLAT" --out dist/wheels-arm64' in build
+    assert "wheel==0.48.0" in build
+    assert "--plat \"$ARM64_PLAT\" -w" not in build  # aarch64 는 auditwheel 로 repair 하지 않는다
+    # 보조 스크립트는 빌드가 끝난 뒤 받아 호출 저장소 빌드에 영향을 주지 않는다
+    assert build.index("--arch aarch64") < build.index("repository: E4-Actions/workflows")
+
+
+def test_symbol_check_uses_readelf_not_nm():
+    build = code(jobs()["build"])
+    assert "nm " not in build and "$(nm" not in build
+    assert "readelf -h" in build and "AArch64" in build and "X86-64" in build
+
+
+def test_wheels_artifacts_split_by_cpu():
+    build = code(jobs()["build"])
+    assert "name: wheels-${{ runner.os }}" in build and "name: wheels-Linux-arm64" in build
+    assert "path: dist/wheels-arm64/*.whl" in build
+    assert 'check_dir dist/wheels-arm64 "$ARM64_PLAT"' in build
+
+
+def test_windows_uses_uv_python_instead_of_setup_python():
+    for job in ("build", "test"):
+        body = code(jobs()[job])
+        assert "uv python install" in body and "uv python find" in body
+        for s in steps(jobs()[job]):
+            if "actions/setup-python" in s:
+                assert "runner.os != 'Windows'" in s, job
+    assert "actions/setup-python" not in code(jobs()["build"])
+
+
+def test_stage_gates_jobs():
+    j = jobs()
+    assert "if: ${{ inputs.stage != 'finish' }}" in code(j["build"])
+    for name in ("test", "test-arm64", "release"):
+        header = code(j[name]).split("steps:")[0]
+        assert "inputs.stage != 'build'" in header and "needs.check-inputs.result == 'success'" in header, name
+    for name in ("test", "test-arm64"):
+        header = code(j[name]).split("steps:")[0]
+        assert "inputs.stage == 'finish' || needs.build.result == 'success'" in header, name
+    assert "inputs.linux_arm64" in code(j["test-arm64"]).split("steps:")[0]
+    rel = code(j["release"]).split("steps:")[0]
+    assert "needs: [check-inputs, build, test, test-arm64]" in rel
+    assert "needs.test-arm64.result == 'skipped'" in rel and "needs.test.result == 'success'" in rel
+
+
+def test_arm64_test_runs_commands_in_docker_not_container_job():
+    job = jobs()["test-arm64"]
+    header = code(job).split("steps:")[0]
+    assert "container:" not in header  # 잡 전체를 arm64 container 로 두지 않는다
+    body = code(job)
+    assert "docker run --rm --platform linux/arm64" in body
+    assert "scripts/arm64_test.sh" in body
+    assert "name: wheels-Linux-arm64" in body
+    for var in ("PRE_BUILD", "SMOKE_COMMAND", "POST_INSTALL", "ALL_WHEELS_DIR", "RELEASE_TAG", "GH_TOKEN"):
+        assert f"-e {var}" in body, var
+    assert "binfmt 확인" in body
+    for mark in SECRET_MARKS + ("secrets.dist",):
+        assert mark not in body
+
+
+def test_release_counts_three_cpus_when_arm64():
+    rel = code(jobs()["release"])
+    assert "ARM64: ${{ inputs.linux_arm64 }}" in rel and "platforms=3" in rel
+
+
+def test_check_inputs_resolves_arm64_container_with_separate_output_key():
+    body = code(jobs()["check-inputs"])
+    assert "--output-name linux_arm64_container" in body
+    assert "linux_arm64_container: ${{ steps.container-arm64.outputs.linux_arm64_container }}" in body
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 필요")
+@pytest.mark.parametrize(
+    ("stage", "ok"),
+    [("all", True), ("build", True), ("finish", True), ("x", False), ("", False)],
+)
+def test_check_inputs_validates_stage(tmp_path, stage, ok):
+    step = next(s for s in steps(jobs()["check-inputs"]) if "name: 입력 검증" in s)
+    env = {
+        "PATH": os.environ.get("PATH", ""), "STAGE": stage, "REF": SHA,
+        "VERSION": "1.0.0", "CHANNEL": "release", "TAG": "v1.0.0",
+    }
+    r = subprocess.run([BASH, "-c", _run_block(step)], env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert (r.returncode == 0) is ok, r.stderr
+
+
+def _binfmt_run(tmp_path, uname_out, rc):
+    step = next(s for s in steps(jobs()["test-arm64"]) if "name: binfmt 확인" in s)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    docker = bindir / "docker"
+    docker.write_text(f"#!/bin/sh\necho '{uname_out}'\nexit {rc}\n", encoding="utf-8")
+    docker.chmod(0o755)
+    env = {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}", "ARM64_IMAGE": "img"}
+    return subprocess.run([BASH, "-c", _run_block(step)], env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_binfmt_check_passes_on_aarch64(tmp_path):
+    assert _binfmt_run(tmp_path, "aarch64", 0).returncode == 0
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_binfmt_check_fails_with_reason(tmp_path):
+    r = _binfmt_run(tmp_path, "exec format error", 126)
+    assert r.returncode == 1
+    assert "::error title=binfmt::" in r.stdout and "qemu-user-static" in r.stdout
+
+
+def test_arm64_test_script_runs_hooks_in_same_order():
+    sh = (WF_DIR.parent.parent / "scripts" / "arm64_test.sh").read_text(encoding="utf-8")
+    order = [sh.index(m) for m in ('bash -c "$PRE_BUILD"', "uv venv", "import importlib", "pytest -q", 'bash -c "$SMOKE_COMMAND"', 'bash -c "$POST_INSTALL"')]
+    assert order == sorted(order)
+    assert "VENV_PY" in sh and "chown -R" in sh
+
+
+def test_readme_documents_new_inputs():
+    readme = (WF_DIR.parent.parent / "README.md").read_text(encoding="utf-8")
+    for token in ("`stage`", "`linux_arm64`", "wheels-Linux-arm64", "`platforms`", "wheels_artifact_arm64", "TARGETARCH", "GitHub 러너로 대체하지 않"):
+        assert token in readme, token
