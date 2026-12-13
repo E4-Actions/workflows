@@ -13,6 +13,7 @@
 - 호출 쪽 워크플로 안에서 이 저장소 파일을 `uses: ./` 로 부를 수 없으므로, 보조 스크립트가 필요한 재사용 워크플로
   (`prune-dev`·`cut-release`)는 `workflows_ref` 입력(기본 `v1`)으로 이 저장소를 `.workflows/` 에 받는다. 호출 쪽 `@` 값과 같게 맞춘다.
 - 재사용 워크플로의 `GITHUB_TOKEN` 권한은 호출 잡의 `permissions` 가 상한이다(낮출 수만 있음). 호출 쪽이 필요한 권한을 명시한다.
+  건너뛰는 잡의 선언까지 시작 전에 검사하므로, `python-wheels` 는 `stage: build` 로만 불러도 `contents: write` 를 준다(작으면 `startup_failure`).
 
 ## 구성
 
