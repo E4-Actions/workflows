@@ -2,6 +2,10 @@
 # 태그: dev 는 `<label>`·`edge`, release 는 `v<version>`·`sha-<7자리>`. `latest` 는 두지 않는다.
 # 판은 `ref`·`version`·`label` 입력으로만 정하고 github.ref 로 추정하지 않는다.
 # 호출 쪽 `permissions` 가 상한이므로 호출 잡에 `packages: write` 가 있어야 한다.
+# platforms 에 linux/amd64·linux/arm64 둘을 주면 플랫폼마다 load·비 root 확인·verify_command·test_target 을 돌고,
+# push 는 `build-push-action` 한 번으로 매니페스트 목록을 만든다(단일 플랫폼은 로컬에 load 한 이미지를 docker push).
+# wheels_artifact_amd64·wheels_artifact_arm64 를 주면 그 아티팩트(같은 워크플로 실행의 wheel)를 받아 BuildKit named context
+# `wheels` 로 넘긴다: <context>/amd64/*.whl·arm64/*.whl. Dockerfile: `COPY --from=wheels ${TARGETARCH}/ /wheels/`.
 name: docker-image
 
 on:
@@ -59,18 +63,30 @@ on:
         description: "buildx 캐시로 쓸 레지스트리 host[:port](HTTP, 인증 없음). 비우면 호출 저장소 변수 BUILD_CACHE, 그것도 없으면 type=gha. 빌드 잡 러너에서 http://<주소>/v2/ 가 5초 안에 답할 때만 쓴다"
         type: string
         default: ''
+      platforms:
+        description: "빌드 플랫폼: linux/amd64(기본) · linux/arm64 · 둘(쉼표 구분, 예 linux/amd64,linux/arm64). arm64 는 러너 호스트에 binfmt(qemu-user-static)가 있어야 한다"
+        type: string
+        default: linux/amd64
+      wheels_artifact_amd64:
+        description: "named context `wheels` 의 amd64/ 로 받을 wheel 아티팩트 이름(예 wheels-Linux). 빈 값이면 받지 않음"
+        type: string
+        default: ''
+      wheels_artifact_arm64:
+        description: "named context `wheels` 의 arm64/ 로 받을 wheel 아티팩트 이름(예 wheels-Linux-arm64). 빈 값이면 받지 않음"
+        type: string
+        default: ''
       push:
         description: false 면 빌드·검증만 하고 레지스트리에 올리지 않음(로그인도 생략)
         type: boolean
         default: true
       skip_checks:
-        description: true 면 verify_command·test_target 을 생략(같은 캐시로 이미 검증한 뒤 push 만 할 때). 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돈다
+        description: true 면 verify_command·test_target 을 생략(같은 캐시로 이미 검증한 뒤 push 만 할 때). 캐시 레지스트리를 실제로 쓸 때만 적용하고 gha 로 대체되면 검증을 그대로 돈다. 플랫폼이 둘이면 적용될 때 load 빌드·비 root 확인도 건너뛰고 바로 push(단일 플랫폼은 load 한 이미지를 push 하므로 load 빌드는 항상 함)
         type: boolean
         default: false
       runner:
-        description: 러너 라벨
+        description: 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
       timeout_minutes:
         type: number
         default: 60
@@ -126,7 +142,78 @@ jobs:
       - id: short
         run: echo "sha7=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
+      # platforms 검증: 지원 값만, 중복·빈 값 없음. 둘이면 multi=true
+      - id: plat
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          WHEELS_AMD64: ${{ inputs.wheels_artifact_amd64 }}
+          WHEELS_ARM64: ${{ inputs.wheels_artifact_arm64 }}
+        run: |
+          set -eu
+          fail() { echo "입력 오류: $1" >&2; exit 1; }
+          amd64=false; arm64=false; count=0
+          for p in $(printf '%s' "$PLATFORMS" | tr ',' ' '); do
+            case "$p" in
+              linux/amd64) [ "$amd64" = false ] || fail "platforms 중복: $p"; amd64=true ;;
+              linux/arm64) [ "$arm64" = false ] || fail "platforms 중복: $p"; arm64=true ;;
+              *) fail "platforms 는 linux/amd64·linux/arm64 만: $p" ;;
+            esac
+            count=$((count + 1))
+          done
+          [ "$count" -ge 1 ] || fail "platforms 가 비어 있음"
+          list=$(printf '%s' "$PLATFORMS" | tr -d ' ')
+          # wheel 아티팩트를 하나라도 주면 빌드하는 플랫폼마다 필요
+          if [ -n "$WHEELS_AMD64$WHEELS_ARM64" ]; then
+            if [ "$amd64" = true ] && [ -z "$WHEELS_AMD64" ]; then fail "linux/amd64 를 빌드하려면 wheels_artifact_amd64 가 필요함"; fi
+            if [ "$arm64" = true ] && [ -z "$WHEELS_ARM64" ]; then fail "linux/arm64 를 빌드하려면 wheels_artifact_arm64 가 필요함"; fi
+          fi
+          {
+            echo "amd64=$amd64"
+            echo "arm64=$arm64"
+            echo "multi=$([ "$count" -gt 1 ] && echo true || echo false)"
+            echo "list=$list"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@v3
+
+      # 에뮬레이션(binfmt)으로 arm64 를 빌드·실행할 수 있는지 buildx 가 아는 플랫폼 목록으로 확인한다
+      - name: binfmt 확인(linux/arm64)
+        if: steps.plat.outputs.arm64 == 'true'
+        run: |
+          set -u
+          info=$(docker buildx inspect --bootstrap 2>&1) || { echo "::error title=binfmt::buildx 를 시작하지 못함: $info"; exit 1; }
+          if ! printf '%s\n' "$info" | grep -E '^Platforms:' | grep -q 'linux/arm64'; then
+            echo "::error title=binfmt::buildx 가 linux/arm64 를 지원하지 않음: 이 러너 호스트에 qemu-user-static 이 없거나 binfmt_misc 에 qemu-aarch64 가 등록되지 않았다"
+            printf '%s\n' "$info" | grep -E '^Platforms:' || true
+            exit 1
+          fi
+          echo "linux/arm64 에뮬레이션 확인"
+
+      # 같은 워크플로 실행에서 만든 wheel 을 받아 named context `wheels` 로 넘긴다(amd64/·arm64/)
+      - uses: actions/download-artifact@v4
+        if: inputs.wheels_artifact_amd64 != '' && steps.plat.outputs.amd64 == 'true'
+        with:
+          name: ${{ inputs.wheels_artifact_amd64 }}
+          path: ${{ runner.temp }}/docker-wheels/amd64
+
+      - uses: actions/download-artifact@v4
+        if: inputs.wheels_artifact_arm64 != '' && steps.plat.outputs.arm64 == 'true'
+        with:
+          name: ${{ inputs.wheels_artifact_arm64 }}
+          path: ${{ runner.temp }}/docker-wheels/arm64
+
+      - id: wheels
+        env:
+          ANY: ${{ inputs.wheels_artifact_amd64 }}${{ inputs.wheels_artifact_arm64 }}
+          DIR: ${{ runner.temp }}/docker-wheels
+        run: |
+          set -eu
+          if [ -n "$ANY" ]; then
+            find "$DIR" -name '*.whl' | sort
+            echo "contexts=wheels=$DIR" >> "$GITHUB_OUTPUT"
+          else
+            echo "contexts=" >> "$GITHUB_OUTPUT"
+          fi
 
       # 캐시 레지스트리는 이 잡의 러너에서 접속을 확인한다(러너마다 클러스터 안인지 다름)
       # vars 는 호출 저장소의 변수다. ref 는 저장소·채널별(소문자)
@@ -152,7 +239,7 @@ jobs:
             echo "빌드 캐시: gha(레지스트리 ${HOST:-미지정} 사용 안 함)"
           fi
           echo "registry=$use" >> "$GITHUB_OUTPUT"
-          # 캐시 레지스트리를 쓸 때만 검증 생략을 허용
+          # 캐시 레지스트리를 쓸 때만 검증 생략을 허용(플랫폼이 둘이면 load 빌드·비 root 확인도 같이 생략)
           skip=false
           [ "$use" = true ] && [ "${SKIP_CHECKS}" = true ] && skip=true
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
@@ -195,8 +282,28 @@ jobs:
             org.opencontainers.image.revision=${{ inputs.ref }}
             org.opencontainers.image.version=${{ inputs.version }}
 
-      # push 전에 로컬에 빌드(load)해 검증한다
-      - id: build
+      # 검사용 로컬 태그: 단일 플랫폼은 meta 태그 그대로(그대로 push), 둘이면 플랫폼 접미사를 붙여 서로 덮어쓰지 않게(push 안 함)
+      - id: checktags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          MULTI: ${{ steps.plat.outputs.multi }}
+        run: |
+          set -eu
+          for arch in amd64 arm64; do
+            {
+              echo "$arch<<EOF"
+              printf '%s\n' "$TAGS" | while read -r t; do
+                if [ -z "$t" ]; then continue; fi
+                if [ "$MULTI" = true ]; then echo "$t-$arch"; else echo "$t"; fi
+              done
+              echo EOF
+            } >> "$GITHUB_OUTPUT"
+          done
+
+      # push 전에 로컬에 빌드(load)해 검증한다. 플랫폼마다 따로(load 는 한 플랫폼만 된다)
+      # 플랫폼이 둘이고 skip_checks 가 적용되면 건너뛰고 바로 push 로 간다(단일 플랫폼은 이 이미지를 push 하므로 항상 빌드)
+      - id: build-amd64
+        if: steps.plat.outputs.amd64 == 'true' && (steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true')
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.context }}
@@ -205,43 +312,82 @@ jobs:
           load: true
           push: false
           provenance: false
+          build-contexts: ${{ steps.wheels.outputs.contexts }}
           build-args: |
             VERSION=${{ inputs.version }}
             ${{ inputs.build_args }}
           secrets: |
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.checktags.outputs.amd64 }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+
+      - id: build-arm64
+        if: steps.plat.outputs.arm64 == 'true' && (steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true')
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          target: ${{ inputs.target }}
+          platforms: linux/arm64
+          load: true
+          push: false
+          provenance: false
+          build-contexts: ${{ steps.wheels.outputs.contexts }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+            ${{ inputs.build_args }}
+          secrets: |
+            ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
+          tags: ${{ steps.checktags.outputs.arm64 }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: ${{ steps.cache.outputs.from }}
           cache-to: ${{ steps.cache.outputs.to }}
 
       - name: 태그 개수·비 root 실행 확인
+        if: steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
+          AMD64: ${{ steps.plat.outputs.amd64 }}
+          ARM64: ${{ steps.plat.outputs.arm64 }}
+          TAGS_AMD64: ${{ steps.checktags.outputs.amd64 }}
+          TAGS_ARM64: ${{ steps.checktags.outputs.arm64 }}
         run: |
           set -eu
           n=$(printf '%s\n' "$TAGS" | grep -c .)
           [ "$n" -eq 2 ] || { echo "태그가 2개가 아님: $TAGS" >&2; exit 1; }
           if printf '%s\n' "$TAGS" | grep -q ':latest$'; then echo "latest 태그는 두지 않음: $TAGS" >&2; exit 1; fi
-          first=$(printf '%s\n' "$TAGS" | head -n1)
-          uid=$(docker run --rm --entrypoint id "$first" -u)
-          echo "실행 UID=$uid"
-          [ "$uid" != "0" ]
+          check() {
+            first=$(printf '%s\n' "$2" | head -n1)
+            uid=$(docker run --rm --platform "$1" --entrypoint id "$first" -u)
+            echo "실행 UID($1)=$uid"
+            [ "$uid" != "0" ]
+          }
+          if [ "$AMD64" = true ]; then check linux/amd64 "$TAGS_AMD64"; fi
+          if [ "$ARM64" = true ]; then check linux/arm64 "$TAGS_ARM64"; fi
 
+      # 플랫폼마다 한 번씩. 환경 변수 IMAGE_PLATFORM 제공(둘이면 IMAGE_TAG(S) 는 `-amd64`·`-arm64` 접미사가 붙은 로컬 태그)
       - name: 이미지 검증(verify_command)
         if: inputs.verify_command != '' && steps.cache.outputs.skip != 'true'
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
           HOOK: ${{ inputs.verify_command }}
+          AMD64: ${{ steps.plat.outputs.amd64 }}
+          ARM64: ${{ steps.plat.outputs.arm64 }}
+          TAGS_AMD64: ${{ steps.checktags.outputs.amd64 }}
+          TAGS_ARM64: ${{ steps.checktags.outputs.arm64 }}
         run: |
           set -eu
-          export IMAGE_TAGS="$TAGS"
-          IMAGE_TAG=$(printf '%s\n' "$TAGS" | head -n1)
-          export IMAGE_TAG
-          bash -c "$HOOK"
+          verify() {
+            export IMAGE_PLATFORM="$1" IMAGE_TAGS="$2"
+            IMAGE_TAG=$(printf '%s\n' "$2" | head -n1)
+            export IMAGE_TAG
+            bash -c "$HOOK"
+          }
+          if [ "$AMD64" = true ]; then verify linux/amd64 "$TAGS_AMD64"; fi
+          if [ "$ARM64" = true ]; then verify linux/arm64 "$TAGS_ARM64"; fi
 
-      - name: 시험 단계 빌드(test_target)
-        if: inputs.test_target != '' && steps.cache.outputs.skip != 'true'
+      - name: 시험 단계 빌드(test_target, amd64)
+        if: inputs.test_target != '' && steps.plat.outputs.amd64 == 'true' && steps.cache.outputs.skip != 'true'
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.context }}
@@ -250,6 +396,7 @@ jobs:
           load: false
           push: false
           provenance: false
+          build-contexts: ${{ steps.wheels.outputs.contexts }}
           build-args: |
             VERSION=${{ inputs.version }}
             ${{ inputs.build_args }}
@@ -257,8 +404,47 @@ jobs:
             ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
           cache-from: ${{ steps.cache.outputs.from }}
 
+      - name: 시험 단계 빌드(test_target, arm64)
+        if: inputs.test_target != '' && steps.plat.outputs.arm64 == 'true' && steps.cache.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          target: ${{ inputs.test_target }}
+          platforms: linux/arm64
+          load: false
+          push: false
+          provenance: false
+          build-contexts: ${{ steps.wheels.outputs.contexts }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+            ${{ inputs.build_args }}
+          secrets: |
+            ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
+          cache-from: ${{ steps.cache.outputs.from }}
+
+      # 플랫폼이 둘이면 같은 빌드 캐시·같은 wheel 로 한 번에 올려 매니페스트 목록 하나로 만든다(docker push 는 목록을 못 만듦)
+      - name: 태그 push(매니페스트 목록)
+        if: inputs.push && steps.plat.outputs.multi == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          target: ${{ inputs.target }}
+          platforms: ${{ steps.plat.outputs.list }}
+          load: false
+          push: true
+          provenance: false
+          build-contexts: ${{ steps.wheels.outputs.contexts }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+            ${{ inputs.build_args }}
+          secrets: |
+            ${{ inputs.build_secret_id }}=${{ secrets.build_secret }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ steps.cache.outputs.from }}
+
       - name: 태그 push
-        if: inputs.push
+        if: inputs.push && steps.plat.outputs.multi != 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |

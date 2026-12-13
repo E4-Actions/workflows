@@ -2,7 +2,7 @@
 """pick-runner 셸 경로 시험용 가짜 러너 상태 서버(표준 라이브러리만, 127.0.0.1 전용).
 
 경로: `/runners`(정상 JSON 객체), `/retry-after`(503 + `Retry-After: 20`), `/big`(5000 바이트),
-`/slow`(30초 뒤 응답). 그 밖은 404.
+`/partial`(역할 일부 누락·값 오류), `/slow`(30초 뒤 응답). 그 밖은 404.
 
 예: python3 status_server.py --port 18765
 """
@@ -14,7 +14,11 @@ import http.server
 import sys
 import time
 
-RUNNERS = b'{"linux":"my-linux-small","linux-large":"bad label","gpu":"x"}'
+RUNNERS = (
+    b'{"linux":"my-linux-small","linux-large":"my-linux-large","windows":"my-win",'
+    b'"windows-large":"my-win-large","gpu":"x"}'
+)
+PARTIAL = b'{"linux":"my-linux-small","linux-large":"bad label","gpu":"x"}'
 SLOW_SEC = 30
 
 
@@ -24,6 +28,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/runners":
             self._send(200, RUNNERS)
+        elif self.path == "/partial":
+            self._send(200, PARTIAL)
         elif self.path == "/retry-after":
             self._send(503, b"busy", {"Retry-After": "20"})
         elif self.path == "/big":

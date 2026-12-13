@@ -10,9 +10,9 @@ on:
         type: string
         default: ''
       runner:
-        description: 러너 라벨
+        description: 러너 라벨(필수, GitHub 러너 기본값 없음)
         type: string
-        default: ubuntu-latest
+        required: true
 
 permissions: {}
 

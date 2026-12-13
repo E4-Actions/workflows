@@ -123,3 +123,12 @@ def test_cli_empty_image_is_usage_error():
         timeout=30,
     )
     assert r.returncode == 2
+
+
+def test_output_name_option_changes_github_output_key(tmp_path):
+    out = tmp_path / "out"
+    code = lc.main(
+        ["--image", "quay.io/pypa/x", "--output-name", "linux_arm64_container", "--github-output", str(out)]
+    )
+    assert code == 0
+    assert out.read_text(encoding="utf-8") == "linux_arm64_container=quay.io/pypa/x\n"

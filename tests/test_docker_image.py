@@ -42,8 +42,10 @@ def test_cache_step_probes_registry_on_build_runner():
 
 def test_build_uses_selected_cache_everywhere():
     c = code()
-    assert c.count("cache-from: ${{ steps.cache.outputs.from }}") == 2
-    assert c.count("cache-to: ${{ steps.cache.outputs.to }}") == 1
+    # load 빌드 2 + test_target 빌드 2 + 매니페스트 목록 push 1
+    assert c.count("cache-from: ${{ steps.cache.outputs.from }}") == 5
+    # 캐시는 load 빌드(플랫폼마다)만 채운다
+    assert c.count("cache-to: ${{ steps.cache.outputs.to }}") == 2
 
 
 def test_push_false_skips_login_and_push():
@@ -59,3 +61,115 @@ def test_skip_checks_only_with_registry_cache():
     # 기본값(입력 없음)은 기존 동작: 검증 조건은 원래 조건을 유지
     assert "inputs.verify_command != ''" in step("이미지 검증")
     assert "inputs.test_target != ''" in step("시험 단계 빌드")
+
+
+# --- platforms·wheel 아티팩트·러너 필수 ---
+
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+BASH = shutil.which("bash")
+
+
+def input_block(name: str) -> str:
+    m = re.search(rf"^      {name}:\n((?:        .*\n)+)", TEXT.split("\nsecrets:", 1)[0], flags=re.M)
+    assert m, name
+    return m.group(1)
+
+
+def run_block(step_text: str) -> str:
+    lines = step_text.split("run: |\n", 1)[1].splitlines()
+    indent = len(lines[0]) - len(lines[0].lstrip())
+    return "\n".join(l[indent:] for l in lines if l.strip())
+
+
+def test_runner_is_required_without_github_default():
+    block = input_block("runner")
+    assert "required: true" in block and "default" not in block
+    assert "-latest" not in code()
+
+
+def test_new_inputs_defaults():
+    assert "default: linux/amd64" in input_block("platforms")
+    for name in ("wheels_artifact_amd64", "wheels_artifact_arm64"):
+        assert "default: ''" in input_block(name)
+
+
+def test_single_platform_keeps_load_then_docker_push():
+    push = step("태그 push")
+    assert "steps.plat.outputs.multi == 'true'" in push  # 첫 일치는 매니페스트 목록 단계
+    single = next(p for p in re.split(r"^      - ", code(), flags=re.M)[1:] if p.startswith("name: 태그 push\n"))
+    assert "steps.plat.outputs.multi != 'true'" in single and "docker push" in single
+
+
+def test_multi_push_is_one_build_push_action_without_load():
+    multi = next(p for p in re.split(r"^      - ", code(), flags=re.M)[1:] if "태그 push(매니페스트 목록)" in p.splitlines()[0])
+    assert "docker/build-push-action@v6" in multi
+    assert "platforms: ${{ steps.plat.outputs.list }}" in multi
+    assert "load: false" in multi and "push: true" in multi
+    assert "build-contexts: ${{ steps.wheels.outputs.contexts }}" in multi
+
+
+def test_load_builds_per_platform_skip_only_when_multi_and_skip_applies():
+    for arch in ("amd64", "arm64"):
+        s = step(f"build-{arch}")
+        assert f"steps.plat.outputs.{arch} == 'true'" in s
+        assert "steps.plat.outputs.multi != 'true' || steps.cache.outputs.skip != 'true'" in s
+        assert f"platforms: linux/{arch}" in s and "load: true" in s
+        assert "steps.checktags.outputs." + arch in s
+
+
+def test_wheels_become_named_context():
+    c = code()
+    assert "inputs.wheels_artifact_amd64" in c and "docker-wheels/amd64" in c and "docker-wheels/arm64" in c
+    assert 'echo "contexts=wheels=$DIR"' in c
+
+
+def _run_plat(tmp_path, platforms, amd64="", arm64=""):
+    out = tmp_path / "out"
+    out.write_text("", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "GITHUB_OUTPUT": str(out), "PLATFORMS": platforms,
+           "WHEELS_AMD64": amd64, "WHEELS_ARM64": arm64}
+    r = subprocess.run([BASH, "-c", run_block(step("plat"))], env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+    return r, dict(l.split("=", 1) for l in out.read_text(encoding="utf-8").splitlines())
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 필요")
+@pytest.mark.parametrize(
+    ("platforms", "amd64", "arm64", "multi", "list_"),
+    [
+        ("linux/amd64", "true", "false", "false", "linux/amd64"),
+        ("linux/arm64", "false", "true", "false", "linux/arm64"),
+        ("linux/amd64,linux/arm64", "true", "true", "true", "linux/amd64,linux/arm64"),
+        ("linux/arm64, linux/amd64", "true", "true", "true", "linux/arm64,linux/amd64"),
+    ],
+)
+def test_plat_step_accepts(tmp_path, platforms, amd64, arm64, multi, list_):
+    r, out = _run_plat(tmp_path, platforms)
+    assert r.returncode == 0, r.stderr
+    assert (out["amd64"], out["arm64"], out["multi"], out["list"]) == (amd64, arm64, multi, list_)
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 필요")
+@pytest.mark.parametrize("platforms", ["", "linux/arm/v7", "linux/amd64,linux/amd64", "windows/amd64"])
+def test_plat_step_rejects(tmp_path, platforms):
+    r, _ = _run_plat(tmp_path, platforms)
+    assert r.returncode == 1 and "입력 오류" in r.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash 필요")
+def test_plat_step_requires_wheel_artifact_for_each_platform(tmp_path):
+    r, _ = _run_plat(tmp_path, "linux/amd64,linux/arm64", amd64="wheels-Linux")
+    assert r.returncode == 1 and "wheels_artifact_arm64" in r.stderr
+    r, _ = _run_plat(tmp_path, "linux/amd64,linux/arm64", amd64="wheels-Linux", arm64="wheels-Linux-arm64")
+    assert r.returncode == 0, r.stderr
+
+
+def test_binfmt_check_only_for_arm64_and_reads_buildx_platforms():
+    s = step("binfmt 확인")
+    assert "steps.plat.outputs.arm64 == 'true'" in s
+    assert "docker buildx inspect --bootstrap" in s and "qemu-user-static" in s
