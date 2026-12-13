@@ -15,8 +15,10 @@ if [ -n "${HOST_UID:-}" ]; then
   trap 'chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" "$PWD" 2>/dev/null || true' EXIT
 fi
 
-export UV_PYTHON_DOWNLOADS=never
 export RUNNER_OS=Linux RUNNER_ARCH=ARM64
+# 호스트 러너의 RUNNER_TEMP 는 컨테이너에 없는 경로라 안에서 새로 만든다(훅이 호스트 test 잡처럼 쓴다)
+RUNNER_TEMP=$(mktemp -d)
+export RUNNER_TEMP
 "$PY_DIR/bin/python" -m pip install --quiet --root-user-action=ignore "uv==$UV_VERSION"
 export PATH="$PY_DIR/bin:$PATH"
 uname -m
@@ -24,12 +26,15 @@ uname -m
 if [ -n "${PRE_BUILD:-}" ]; then bash -c "$PRE_BUILD"; fi
 
 ls wheels
+# 내려받기 금지는 호스트 test 잡처럼 설치 단계에만 건다(훅이 부르는 설치 스크립트는 관리형 파이썬을 직접 받는다)
+export UV_PYTHON_DOWNLOADS=never
 uv venv --python "$PY_DIR/bin/python" .venv-test
 export VENV_BIN=.venv-test/bin VENV_PY=.venv-test/bin/python
 # shellcheck disable=SC2086
 uv pip install --python "$VENV_PY" ${INSTALL_ARGS:-} wheels/*.whl
 uv export --frozen --only-dev --no-emit-project --no-hashes -q -o dev-requirements.txt
 uv pip install --python "$VENV_PY" -r dev-requirements.txt
+unset UV_PYTHON_DOWNLOADS
 
 "$VENV_PY" - <<'PY'
 import importlib

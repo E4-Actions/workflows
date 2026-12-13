@@ -403,6 +403,45 @@ def test_arm64_test_script_runs_hooks_in_same_order():
     assert "VENV_PY" in sh and "chown -R" in sh
 
 
+def _run_arm64_script(tmp_path, env):
+    """가짜 파이썬·uv 로 arm64_test.sh 를 끝까지 돌린다(컨테이너 없이 훅에 전달되는 환경만 확인)."""
+    root = tmp_path / "work"
+    bindir = tmp_path / "py" / "bin"
+    for d in (root / "wheels", root / "tests", bindir):
+        d.mkdir(parents=True)
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    log = tmp_path / "uv.log"
+    fake_py = "#!/bin/sh\nexit 0\n"
+    fake_uv = (
+        "#!/bin/sh\n"
+        f'echo "$1 downloads=${{UV_PYTHON_DOWNLOADS:-unset}}" >> "{log}"\n'
+        'if [ "$1" = venv ]; then mkdir -p .venv-test/bin; cp "$3" .venv-test/bin/python; fi\n'
+    )
+    for name, text in (("python", fake_py), ("uv", fake_uv)):
+        (bindir / name).write_text(text, encoding="utf-8")
+        (bindir / name).chmod(0o755)
+    sh = (WF_DIR.parent.parent / "scripts" / "arm64_test.sh").read_text(encoding="utf-8")
+    script = tmp_path / "arm64_test.sh"
+    script.write_text(sh.replace("dest=/installed-tests", f'dest="{tmp_path}/installed-tests"'), encoding="utf-8")
+    full = {
+        "PATH": os.environ.get("PATH", ""), "PY_DIR": str(tmp_path / "py"), "UV_VERSION": "0",
+        "PACKAGES": "x", "GITHUB_WORKSPACE": str(root), **env,
+    }
+    r = subprocess.run([BASH, str(script)], env=full, capture_output=True, text=True, encoding="utf-8", check=False)
+    return r, log
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_arm64_hooks_get_same_environment_as_host_test_job(tmp_path):
+    hook = 'echo "hook downloads=${UV_PYTHON_DOWNLOADS:-unset}"; test -d "$RUNNER_TEMP" && echo "temp ok"'
+    r, log = _run_arm64_script(tmp_path, {"POST_INSTALL": hook, "SMOKE_COMMAND": hook, "PRE_BUILD": hook})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("hook downloads=unset") == 3  # 훅의 설치 스크립트가 관리형 파이썬을 받을 수 있어야 함
+    assert r.stdout.count("temp ok") == 3
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert calls and all(c.endswith("downloads=never") for c in calls)  # 설치 단계는 이미지의 파이썬만
+
+
 def test_readme_documents_new_inputs():
     readme = (WF_DIR.parent.parent / "README.md").read_text(encoding="utf-8")
     for token in ("`stage`", "`linux_arm64`", "wheels-Linux-arm64", "`platforms`", "wheels_artifact_arm64", "TARGETARCH", "GitHub 러너로 대체하지 않"):
