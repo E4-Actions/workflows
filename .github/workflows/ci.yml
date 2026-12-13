@@ -1,11 +1,10 @@
 # 자체 CI: 테스트, actionlint, PR 제목 검사, 판 계산·러너 고르기 composite action 실행 확인
 name: ci
 
+# 자동으로 시작하지 않는다: GitHub 호스트 러너를 쓰지 않으므로 같은 검사를 관리자가 비공개 저장소에서 자체 러너로 돌린다.
+# 공개 저장소의 fork PR 코드가 자체 러너에서 저절로 돌지 않게 하려는 뜻이기도 하다. 이 파일은 호스트 러너에서 손으로 돌릴 때만 쓴다.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -172,9 +171,3 @@ jobs:
           set -eu
           gh --version
           test "$(command -v gh)" = "$RUNNER_TEMP/gh/bin/gh"
-
-  pr-title:
-    if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/pr-title.yml
-    with:
-      runner: ubuntu-latest   # 이 저장소 자체 CI 는 GitHub 러너(공개 저장소 CI 이전은 별도 작업)
