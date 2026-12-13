@@ -446,3 +446,14 @@ def test_readme_documents_new_inputs():
     readme = (WF_DIR.parent.parent / "README.md").read_text(encoding="utf-8")
     for token in ("`stage`", "`linux_arm64`", "wheels-Linux-arm64", "`platforms`", "wheels_artifact_arm64", "TARGETARCH", "GitHub 러너로 대체하지 않"):
         assert token in readme, token
+
+
+def test_dist_jobs_run_when_build_is_skipped():
+    """stage=finish 는 build 를 건너뛴다. 상태 함수가 없는 if 는 조상에 건너뛴 잡이 있으면 함께 건너뛰어 공개 배포가 조용히 빠진다."""
+    j = jobs()
+    needs = {"dist-publish": ["release"], "dist-smoke": ["dist-publish"], "dist-latest": ["dist-publish", "dist-smoke"]}
+    for name, upstream in needs.items():
+        cond = re.search(r"^    if: (.*)$", j[name], re.M).group(1)
+        assert "!cancelled()" in cond, name
+        for up in upstream:
+            assert f"needs.{up}.result == 'success'" in cond, (name, up)
