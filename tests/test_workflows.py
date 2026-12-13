@@ -334,9 +334,17 @@ def test_arm64_test_runs_commands_in_docker_not_container_job():
     assert "name: wheels-Linux-arm64" in body
     for var in ("PRE_BUILD", "SMOKE_COMMAND", "POST_INSTALL", "ALL_WHEELS_DIR", "RELEASE_TAG", "GH_TOKEN"):
         assert f"-e {var}" in body, var
+    # 러너가 GITHUB_* 의 env: 값을 덮어쓰므로 컨테이너 안 경로는 -e 에 값으로 준다
+    assert "-e GITHUB_WORKSPACE=/work" in body
     assert "binfmt 확인" in body
     for mark in SECRET_MARKS + ("secrets.dist",):
         assert mark not in body
+
+
+def test_no_env_overrides_of_runner_default_variables():
+    for path in sorted(WF_DIR.glob("*.yml")):
+        bad = re.findall(r"^\s+(?:GITHUB|RUNNER)_[A-Z_]+:.*$", code(path.read_text(encoding="utf-8")), flags=re.M)
+        assert [b for b in bad if "GITHUB_TOKEN" not in b] == [], path.name
 
 
 def test_release_counts_three_cpus_when_arm64():
