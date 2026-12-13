@@ -676,14 +676,14 @@ jobs:
           PRE_BUILD: ${{ inputs.pre_build }}
           SMOKE_COMMAND: ${{ inputs.smoke_command }}
           POST_INSTALL: ${{ inputs.post_install }}
-          GITHUB_WORKSPACE: /work
         run: |
           set -eu
+          # GITHUB_* 는 러너가 env: 값을 덮어쓰므로 컨테이너 안 경로를 -e 에 값으로 준다
           docker run --rm --platform linux/arm64 -v "$PWD:/work" -w /work \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -e UV_VERSION -e PY_DIR -e PACKAGES -e INSTALL_ARGS -e MARKERS -e EXTRA_FILES \
             -e PRE_BUILD -e SMOKE_COMMAND -e POST_INSTALL \
-            -e RELEASE_TAG -e ALL_WHEELS_DIR -e GH_TOKEN -e GITHUB_WORKSPACE \
+            -e RELEASE_TAG -e ALL_WHEELS_DIR -e GH_TOKEN -e GITHUB_WORKSPACE=/work \
             --entrypoint bash "$ARM64_IMAGE" /work/.workflows/scripts/arm64_test.sh
 
   release:
