@@ -17,6 +17,8 @@
 
 ## 구성
 
+구성과 실행 순서 그림은 [docs/diagrams](docs/diagrams/README.md) 에 있다.
+
 | 경로 | 역할 |
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
@@ -182,7 +184,15 @@ jobs:
   git push origin vX.Y.Z
   ```
 
+  릴리스·개발판 빌드가 도는 동안에는 그 저장소에 `.github/workflows/` 를 바꾸는 PR 을 병합하지 않는다(다른 변경은 괜찮음).
   빌드 도중에 기본 브랜치의 워크플로가 바뀌면 Release 단계에서 403 으로 실패한다. 정식판은 같은 명령으로 내고, 개발판은 이어지는 main 빌드가 새로 만든다.
+- 옛 판 패치(`release/X.Y`)를 낸 뒤에는 프로그램 저장소의 `offline-check.yml` 을 그 태그로 수동 실행한다(있는 저장소만).
+  릴리스 뒤의 자동 실행은 가장 높은 판만 확인한다.
+
+  ```bash
+  gh workflow run offline-check.yml -f tag=vX.Y.Z -f overlay=false
+  ```
+
 - 중간에 실패하면 "실패한 job 만 다시 실행"을 쓴다. 정식 태그까지 달린 뒤의 전체 다시 실행은 이미 정식판인 커밋이라 거부된다.
 - 전체 빌드 순서: build → test·이미지 검사 병행 → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
 
@@ -420,11 +430,12 @@ jobs:
 배포 저장소 쓰기는 GitHub App 설치 토큰으로 한다(만료되는 개인 토큰을 쓰지 않음). 필요한 잡마다 `actions/create-github-app-token` 으로
 그 `*-dist` 저장소 하나·`contents: write` 로 한정한 토큰을 단계에서 발급한다.
 
-GitHub App 만들기(한 번, 모든 `*-dist` 가 공유):
+GitHub App 만들기(한 번, 모든 `*-dist` 와 자동 병합을 쓰는 프로그램 저장소가 공유):
 
 1. 조직 설정 → Developer settings → GitHub Apps → New GitHub App(조직 소유로).
 2. Webhook 은 끈다(Active 해제). Repository permissions 에서 Contents: Read and write 만 주고 나머지는 모두 No access.
-3. 만든 뒤 Install App 으로 조직에 설치하고 Only select repositories 에서 `*-dist` 저장소만 고른다(새 `*-dist` 를 만들면 여기에 추가).
+3. 만든 뒤 Install App 으로 조직에 설치하고 Only select repositories 에서 `*-dist` 저장소와 `python-ci` 로
+   자동 병합하는 프로그램 저장소를 고른다(새 저장소를 만들면 여기에 추가). 프로그램 저장소가 빠지면 큐의 병합용 토큰 발급이 실패한다.
 4. Generate a private key 로 개인 키(`.pem`)를 만든다. App ID(또는 Client ID)와 키 전문을 호출 쪽 저장소(또는 조직) secret
    `DIST_APP_ID`·`DIST_APP_PRIVATE_KEY` 로 넣는다.
 
