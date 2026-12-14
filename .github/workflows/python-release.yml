@@ -5,9 +5,12 @@
 #  - 수동 실행(dry_run=true): 다음 판과 설정만 확인
 #  - vX.Y.Z 태그 push: 그 커밋을 전체 빌드해 정식판
 # 순서: build → test 와 image-check 병행 → publish(태그 → Release → 공개 배포) → image(push) → prune(개발판만)
+# 기본 브랜치에서 낸 정식판은 다시 빌드하지 않음: promote(같은 커밋의 개발판을 확인해 판 번호만 교체) → publish → image-tag.
+#  개발판이 없거나 맞지 않으면 이유를 실행 요약에 남기고 위의 전체 빌드로 진행. 판 교체·확인이 실패하면 멈춤
 # 안쪽 부품은 `./` 로 부른다: 이 파일과 같은 커밋의 파일이 쓰인다. 보조 스크립트만 workflows_ref 로 받는다.
 # 러너: 가벼운 일은 호출 저장소 변수 RUNNER_LIGHT, 나머지는 변수 ARC_STATUS_URL 이 답하는 역할별 라벨.
-# 호출 job 의 권한: contents: write, packages: write(이미지가 없어도 필요. 건너뛰는 job 의 권한까지 시작 전에 검사됨)
+# 호출 job 의 권한: contents: write, packages: write, actions: read(같은 커밋의 개발판 실행 조회).
+#  이미지가 없어도 모두 필요: 건너뛰는 job 의 권한까지 시작 전에 검사되고 모자라면 startup_failure
 name: python-release
 
 on:
@@ -17,6 +20,10 @@ on:
         description: 수동 실행에서 true 면 다음 판과 설정만 확인하고 아무것도 올리지 않음(push 로 시작하면 무시)
         type: boolean
         default: true
+      dev_wait_minutes:
+        description: 정식판을 낼 때 같은 커밋의 개발판 실행이 끝나길 기다릴 상한(분, 최대 110). 넘으면 전체 빌드
+        type: number
+        default: 45
       workflows_ref:
         description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
         type: string
@@ -50,6 +57,9 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       create_tag: ${{ steps.plan.outputs.create_tag }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      dev_label: ${{ steps.plan.outputs.dev_label }}
+      dev_version: ${{ steps.plan.outputs.dev_version }}
       config: ${{ steps.config.outputs.config }}
       runner_linux: ${{ fromJSON(steps.pick.outputs.map).linux }}
       runner_windows: ${{ fromJSON(steps.pick.outputs.map)[fromJSON(steps.config.outputs.config).windows_runner] }}
@@ -99,9 +109,33 @@ jobs:
         with:
           status_url: ${{ vars.ARC_STATUS_URL }}
 
-  build:
+  # 같은 커밋의 개발판을 확인해 판 번호만 교체(컴파일·전체 시험 없음). 재사용할 수 없으면 성공하고 reused=false
+  promote:
     needs: plan
-    if: needs.plan.outputs.channel != ''
+    if: needs.plan.outputs.reuse == 'true'
+    uses: ./.github/workflows/promote.yml
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      dev_wait_minutes: ${{ inputs.dev_wait_minutes }}
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      dev_version: ${{ needs.plan.outputs.dev_version }}
+      dev_label: ${{ needs.plan.outputs.dev_label }}
+      config: ${{ needs.plan.outputs.config }}
+      runner_light: ${{ vars.RUNNER_LIGHT }}
+      runner_linux: ${{ needs.plan.outputs.runner_linux }}
+      runner_windows: ${{ needs.plan.outputs.runner_windows }}
+
+  # promote 가 실패했으면 빌드로 넘어가지 않음
+  build:
+    needs: [plan, promote]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' &&
+      (needs.promote.result == 'skipped' || (needs.promote.result == 'success' && needs.promote.outputs.reused != 'true')) }}
     uses: ./.github/workflows/python-wheels.yml
     # 안쪽 release job 의 선언(contents: write)까지 시작 전에 검사됨
     permissions:
@@ -181,12 +215,14 @@ jobs:
       test_target: test
       verify_command: ${{ fromJSON(needs.plan.outputs.config).image_check != '' && format('VERSION={1} {0} "$IMAGE_TAG" {1}', fromJSON(needs.plan.outputs.config).image_check, needs.plan.outputs.version) || '' }}
 
-  # 시험·이미지 검사가 모두 통과한 뒤에만 태그·Release·공개 배포
+  # 시험·이미지 검사(재사용이면 promote 의 확인)가 모두 통과한 뒤에만 태그·Release·공개 배포
   publish:
-    needs: [plan, build, test, image-check]
+    needs: [plan, promote, build, test, image-check]
     if: >-
-      ${{ !cancelled() && needs.test.result == 'success' &&
-      (needs.image-check.result == 'success' || (needs.image-check.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')) }}
+      ${{ !cancelled() &&
+      ((needs.promote.result == 'success' && needs.promote.outputs.reused == 'true') ||
+      (needs.test.result == 'success' &&
+      (needs.image-check.result == 'success' || (needs.image-check.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')))) }}
     uses: ./.github/workflows/python-wheels.yml
     permissions:
       contents: write
@@ -239,6 +275,43 @@ jobs:
       wheels_artifact_arm64: ${{ fromJSON(needs.plan.outputs.config).image_wheels_arm64 }}
       test_target: test
       verify_command: ${{ fromJSON(needs.plan.outputs.config).image_check != '' && format('VERSION={1} {0} "$IMAGE_TAG" {1}', fromJSON(needs.plan.outputs.config).image_check, needs.plan.outputs.version) || '' }}
+
+  # 재사용 경로: promote 가 확인한 digest 에 태그만 단다
+  image-tag:
+    needs: [plan, promote, publish]
+    if: >-
+      ${{ !cancelled() && needs.promote.result == 'success' && needs.promote.outputs.reused == 'true' &&
+      needs.publish.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    # 매니페스트만 올림. 실측 전 어림 1분
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # docker-image.yml 의 정식판 태그와 같은 이름(v<판>, sha-<7자>)
+      - name: 이미지 태그
+        env:
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          DIGESTS: ${{ needs.promote.outputs.image_digests }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: python3 .workflows/scripts/promote_image.py tag --image "$IMAGE" --digests "$DIGESTS" --tag "$TAG" --tag "sha-${SHA:0:7}"
 
   prune:
     needs: [plan, publish, image]

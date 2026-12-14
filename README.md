@@ -32,6 +32,10 @@
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/app_config.py` | 프로그램 저장소의 `.github/config/{build,test,release}.toml` 검사 → 워크플로 입력 JSON |
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
+| `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
+| `scripts/reuse_check.py` | 같은 커밋의 개발판 실행 대기와 재사용 판정·wheel 받기 |
+| `scripts/promote_wheel.py` | wheel·설치된 패키지의 판 번호만 교체하고 나머지가 그대로인지 대조 |
+| `scripts/promote_image.py` | 개발판 이미지에 판 교체 계층 하나를 더해 digest 로 올리고 확인, 마지막에 태그 |
 | `scripts/create_tag.sh` | Release 직전의 정식 주석 태그 생성(같은 커밋이면 통과, 다른 커밋이면 실패) |
 | `scripts/retag_wheels.py` | 교차 컴파일한 aarch64 wheel 에 manylinux 태그를 붙임. x86_64 auditwheel 이 aarch64 대상을 거부해 repair 대신 `readelf` 로 외부 라이브러리가 libc 계열뿐이고 glibc 요구가 태그 이하인지 확인한 뒤 `wheel tags` 로 태그만 바꾼다(`wheel==0.48.0`) |
 | `scripts/arm64_test.sh` | `python-wheels` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
@@ -146,6 +150,7 @@ jobs:
     permissions:
       contents: write   # 태그·Release
       packages: write   # 이미지(없는 저장소도 필요: 건너뛰는 job 의 권한까지 시작 전에 검사됨)
+      actions: read     # 같은 커밋의 개발판 실행이 끝났는지 조회
     with:
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
       workflows_ref: v1 # 위 `@` 값과 같게
@@ -157,6 +162,11 @@ jobs:
 - 호출 파일에 `concurrency` 를 두지 않는다. 동시 실행 묶음은 공용 쪽이 정한다(개발판과 정식판이 다른 묶음).
 - 호출 저장소 변수: `RUNNER_LIGHT`(가벼운 job 의 러너 라벨), `ARC_STATUS_URL`(역할 → 러너 라벨 주소). 선택 `QUAY_MIRROR`·`BUILD_CACHE`.
 - 정식판은 기본 브랜치나 `release/*` 에서 `dry_run=false` 로 수동 실행한다. 태그는 시험·이미지 검사가 끝난 뒤 Release 직전에 단다.
+- 기본 브랜치에서 내는 정식판은 다시 빌드하지 않는다. 같은 커밋의 개발판(Release·이미지)을 확인해 패키지 정보란의 판 번호만 바꾸고,
+  모든 플랫폼에 설치해 판·기동을 확인한 뒤 배포한다(pytest·`install_check` 는 개발판에서 통과했으므로 생략).
+  개발판이 아직 만들어지는 중이면 `dev_wait_minutes`(기본 45, 최대 110)까지 기다린다. 개발판이 없거나 커밋·라벨·wheel 이 맞지 않으면
+  이유를 실행 요약에 남기고 전체 빌드로 간다. `release/*` 와 태그 push 는 언제나 전체 빌드다.
+- 중간에 실패하면 "실패한 job 만 다시 실행"을 쓴다. 정식 태그까지 달린 뒤의 전체 다시 실행은 이미 정식판인 커밋이라 거부된다.
 - 전체 빌드 순서: build → test·이미지 검사 병행 → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
 
 ### 설정 파일(`.github/config/`)

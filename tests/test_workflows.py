@@ -240,7 +240,7 @@ def test_dist_smoke_input_check_accepts_empty_or_full_sha(tmp_path, sha, ok):
 # --- linux_arm64·stage·러너 필수 ---
 
 WF_DIR = WF.parent
-CALLABLE = ("python-wheels", "docker-image", "cut-release", "prune-dev", "pr-title", "dist-smoke")
+CALLABLE = ("python-wheels", "promote", "docker-image", "cut-release", "prune-dev", "pr-title", "dist-smoke")
 
 
 def _on_block(path: Path) -> str:
