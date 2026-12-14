@@ -599,6 +599,7 @@ RUN --mount=from=wheels,target=/wheels pip install /wheels/${TARGETARCH}/*.whl
 | `keep` | 5 | 종류별 남길 최근 개발판 수 |
 | `dry_run` | `true` | 지울 목록만 출력(실제 삭제는 `false` 명시) |
 | `image` | 빈 값 | 이미지 판도 정리할 때 `<레지스트리>/<소유자>/<이름>` |
+| `image_from_config` | `false` | `true` 이고 `image` 가 빈 값이면 호출 저장소의 `.github/config/build.toml` 에서 읽음(거기에도 없으면 Release·태그만) |
 | `owner_type` | `orgs` | 이미지 소유자 종류(`orgs`·`users`) |
 | `runner` | 필수 | 러너 라벨(GitHub 러너 기본값 없음) |
 | `workflows_ref` | `v1` | |

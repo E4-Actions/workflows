@@ -18,6 +18,10 @@ on:
         description: 이미지 판도 정리할 때 레지스트리 포함 이미지 이름(<레지스트리>/<소유자>/<이름>). 빈 값이면 Release·태그만
         type: string
         default: ''
+      image_from_config:
+        description: true 면 image 가 빈 값일 때 호출 저장소의 .github/config/build.toml 에서 읽음(그 파일에도 없으면 Release·태그만)
+        type: boolean
+        default: false
       owner_type:
         description: 이미지 소유자 종류(orgs 또는 users)
         type: string
@@ -51,7 +55,6 @@ jobs:
       GH_TOKEN: ${{ secrets.token || github.token }}
       KEEP: ${{ inputs.keep }}
       DRY_RUN: ${{ inputs.dry_run }}
-      IMAGE: ${{ inputs.image }}
       OWNER_TYPE: ${{ inputs.owner_type }}
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +72,30 @@ jobs:
           case "$OWNER_TYPE" in orgs|users) ;; *) echo "owner_type 은 orgs 또는 users: $OWNER_TYPE" >&2; exit 1 ;; esac
           printf '%s' "$KEEP" | grep -Eq '^[1-9][0-9]*$' || { echo "keep 은 1 이상 정수: $KEEP" >&2; exit 1; }
 
+      - name: 호출 저장소 받기(설정 읽기용)
+        if: inputs.image_from_config && inputs.image == ''
+        uses: actions/checkout@v4
+        with:
+          path: .caller
+          persist-credentials: false
+
+      # 설정 읽기에 tomllib(Python 3.11 이상) 필요
+      - if: inputs.image_from_config && inputs.image == ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 설정에서 이미지 이름 읽기
+        id: config
+        if: inputs.image_from_config && inputs.image == ''
+        run: |
+          set -eu
+          python3 .workflows/scripts/app_config.py --repo .caller > config.json
+          echo "image=$(jq -r '.image' config.json)" >> "$GITHUB_OUTPUT"
+
       - name: 현황 수집
+        env:
+          IMAGE: ${{ inputs.image || steps.config.outputs.image }}
         run: |
           set -eu
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {tag_name, prerelease}' | jq -s '.' > releases.json
@@ -117,7 +143,9 @@ jobs:
           done
 
       - name: 이미지 판 삭제
-        if: inputs.dry_run == false && inputs.image != ''
+        if: inputs.dry_run == false && (inputs.image != '' || steps.config.outputs.image != '')
+        env:
+          IMAGE: ${{ inputs.image || steps.config.outputs.image }}
         run: |
           set -eu
           rest="${IMAGE#*/}"

@@ -568,3 +568,14 @@ def test_dist_jobs_run_when_build_is_skipped():
         assert "!cancelled()" in cond, name
         for up in upstream:
             assert f"needs.{up}.result == 'success'" in cond, (name, up)
+
+
+def test_prune_image_from_config_is_optional_and_off():
+    text = (workflow_graph.WF_DIR / "prune-dev.yml").read_text(encoding="utf-8")
+    assert re.search(r"image_from_config:\n        description: .*\n        type: boolean\n        default: false\n", text)
+    body = workflow_graph.jobs("prune-dev")["prune"].split("    steps:\n")[1]
+    parts = re.split(r"^      - ", body, flags=re.MULTILINE)[1:]
+    added = [p for p in parts if "inputs.image_from_config" in p]
+    assert len(added) == 3 and all("if: inputs.image_from_config && inputs.image == ''" in p for p in added)
+    users = [p for p in parts if '"$IMAGE"' in p or "${IMAGE" in p]
+    assert len(users) == 2 and all("IMAGE: ${{ inputs.image || steps.config.outputs.image }}" in p for p in users)
