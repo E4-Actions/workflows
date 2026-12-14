@@ -11,6 +11,9 @@
 | 수동 실행, dry_run=false, 기본 브랜치 | release(main 빌드 재사용 시도) |
 | 수동 실행, dry_run=false, `release/*` 브랜치 | release(전체 빌드) |
 
+수동 실행은 대상 커밋의 워크플로 파일이 기본 브랜치와 다르면 태그를 달 수 없으므로(workflows_guard.py 참고) 빌드 전에
+손 태그 명령을 안내하고 실패. dry run 은 같은 안내를 요약에만 남김. 태그 push 는 태그가 이미 있어 비교하지 않음.
+
 입력(환경 변수): EVENT REF DEFAULT_BRANCH DRY_RUN SHA NEXT PYTHON LABEL IS_RELEASE. 태그 목록은 `--repo` 의 git 에서 읽음.
 예: EVENT=push REF=refs/heads/main ... python3 release_plan.py --repo . --github-output "$GITHUB_OUTPUT"
 종료 코드: 0 성공, 1 진행할 수 없는 상태, 2 사용법·입력 오류.
@@ -27,6 +30,8 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+import workflows_guard
+
 RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 LABEL_RE = re.compile(r"([0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+)-g[0-9a-f]+")
 ENV_KEYS = ("EVENT", "REF", "DEFAULT_BRANCH", "DRY_RUN", "SHA", "NEXT", "PYTHON", "LABEL", "IS_RELEASE")
@@ -34,6 +39,10 @@ ENV_KEYS = ("EVENT", "REF", "DEFAULT_BRANCH", "DRY_RUN", "SHA", "NEXT", "PYTHON"
 
 class PlanError(Exception):
     """진행할 수 없는 상태."""
+
+
+class NeedsHandTag(PlanError):
+    """워크플로 파일이 기본 브랜치와 달라 이 실행이 태그를 달 수 없음. 메시지는 할 일 안내."""
 
 
 def result(mode: str, why: str, **values: str) -> dict[str, str]:
@@ -44,7 +53,14 @@ def result(mode: str, why: str, **values: str) -> dict[str, str]:
     return base | values
 
 
-def decide(env: Mapping[str, str], tags: set[str]) -> dict[str, str]:
+def release_branch(env: Mapping[str, str]) -> str:
+    """정식판을 낼 수 있는 브랜치 이름. 아니면 빈 값."""
+    branch = env["REF"].removeprefix("refs/heads/")
+    allowed = branch != env["REF"] and (branch == env["DEFAULT_BRANCH"] or branch.startswith("release/"))
+    return branch if allowed else ""
+
+
+def decide(env: Mapping[str, str], tags: set[str], workflows_differ: bool = False) -> dict[str, str]:
     """시작 조건과 계산된 판으로 할 일 결정(부작용 없음)."""
     ref, default = env["REF"], env["DEFAULT_BRANCH"]
     tagged = env["IS_RELEASE"] == "true"
@@ -69,8 +85,8 @@ def decide(env: Mapping[str, str], tags: set[str]) -> dict[str, str]:
     if env["DRY_RUN"] == "true":
         why = "이미 정식 태그가 있는 커밋" if tagged else "판만 확인(dry run)"
         return result("dry", why, version=env["NEXT"], tag=tag)
-    branch = ref.removeprefix("refs/heads/")
-    if ref == branch or not (branch == default or branch.startswith("release/")):
+    branch = release_branch(env)
+    if not branch:
         raise PlanError(f"정식판은 {default} 또는 release/* 브랜치에서만 냄: {ref}")
     if tagged:
         raise PlanError(f"이미 정식판이 있는 커밋({env['LABEL']}). 실패한 실행을 잇는 것이면 그 실행에서 실패한 job 만 다시 실행")
@@ -78,6 +94,8 @@ def decide(env: Mapping[str, str], tags: set[str]) -> dict[str, str]:
         raise PlanError(f"다음 판 형식 오류: {env['NEXT']}")
     if tag in tags:
         raise PlanError(f"태그 {tag} 가 다른 커밋에 이미 있음. 판을 확인할 것")
+    if workflows_differ:
+        raise NeedsHandTag(workflows_guard.guide("release", tag, env["SHA"]))
     release = {"channel": "release", "version": env["NEXT"], "tag": tag, "create_tag": "true"}
     if branch != default:
         return result("release", f"{branch} 브랜치라 전체 빌드", **release)
@@ -88,12 +106,16 @@ def decide(env: Mapping[str, str], tags: set[str]) -> dict[str, str]:
     )
 
 
-def summary(plan: Mapping[str, str], env: Mapping[str, str]) -> str:
+def summary(plan: Mapping[str, str], env: Mapping[str, str], workflows_differ: bool = False) -> str:
     names = {"dev": "개발판", "release": "정식판", "dry": "다음 판 확인(아무것도 올리지 않음)", "none": "할 일 없음"}
     lines = [f"## {names[plan['mode']]}", "", f"- 커밋: `{env['SHA']}`"]
     if plan["tag"]:
         lines.append(f"- 판: `{plan['tag']}`")
     lines.append(f"- 방식: {plan['why']}")
+    if plan["mode"] == "dry" and workflows_differ and env["IS_RELEASE"] != "true":
+        lines += ["", "이 커밋에서는 수동 실행으로 정식판을 낼 수 없음", ""]
+        # 정식판을 내지 않는 브랜치의 커밋에는 태그 명령을 권하지 않음
+        lines.append(workflows_guard.guide("release", plan["tag"], env["SHA"]) if release_branch(env) else workflows_guard.REASON)
     return "\n".join(lines) + "\n"
 
 
@@ -124,7 +146,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SHA 는 40자 커밋 sha: {env['SHA']}", file=sys.stderr)
         return 2
     try:
-        plan = decide(env, git_tags(args.repo))
+        differ = env["EVENT"] == "workflow_dispatch" and workflows_guard.differs_in_git(
+            args.repo, env["SHA"], env["DEFAULT_BRANCH"]
+        )
+        plan = decide(env, git_tags(args.repo), differ)
+    except NeedsHandTag as exc:
+        print(workflows_guard.annotation("release-plan", str(exc)), file=sys.stderr)
+        if args.summary:
+            with args.summary.open("a", encoding="utf-8") as out:
+                out.write(f"## 정식판을 낼 수 없음\n\n{exc}")
+        return 1
     except (PlanError, subprocess.SubprocessError, OSError) as exc:
         print(f"::error title=release-plan::{exc}", file=sys.stderr)
         return 1
@@ -133,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             out.writelines(f"{key}={value}\n" for key, value in plan.items())
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as out:
-            out.write(summary(plan, env))
+            out.write(summary(plan, env, differ))
     print(json.dumps(plan, ensure_ascii=False))
     return 0
 

@@ -802,12 +802,14 @@ jobs:
           [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개). stage=finish 면 build 단계를 같은 실행에서 먼저 불렀는지 확인" >&2; exit 1; }
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             notes="${NOTES:-Cython 확장 모듈 wheel(Windows·Linux)과 첨부 파일}"
+            # 빌드 도중 기본 브랜치의 워크플로 파일이 바뀌면 새 태그를 만들 수 없음(403): 원래 오류 뒤에 할 일을 덧붙임
+            guard=(python3 .workflows/scripts/workflows_guard.py run --channel "$CHANNEL" --tag "$TAG" --sha "$SHA" --)
             if [ "$CHANNEL" = dev ]; then
               # 개발판: 태그가 없으므로 고정 sha 에 만들어 프리릴리스로
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
+              "${guard[@]}" gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
             else
               # 정식판: create_tag 면 여기서 태그를 달고(앞 단계가 실패하면 태그도 없음), 아니면 이미 있는 태그를 확인만 함
-              if [ "$CREATE_TAG" = true ]; then bash .workflows/scripts/create_tag.sh "$TAG" "$SHA"; fi
+              if [ "$CREATE_TAG" = true ]; then "${guard[@]}" bash .workflows/scripts/create_tag.sh "$TAG" "$SHA"; fi
               gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes"
             fi
           fi

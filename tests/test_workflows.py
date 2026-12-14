@@ -364,11 +364,15 @@ def test_new_options_are_off_by_default():
 
 FAKE_GH = """#!/bin/sh
 echo "$*" >> "$GH_LOG"
-case "$1 $2" in "release view") exit 1 ;; esac
+case "$1 $2" in
+  "release view") exit 1 ;;
+  "release create") if [ -n "${DENY:-}" ]; then echo "HTTP 403: Resource not accessible by integration (x)" >&2; exit 1; fi ;;
+  "api "*) case "$2" in *"?ref="*) echo head ;; *) echo main ;; esac ;;
+esac
 """
 
 
-def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach_all="false", wheels=3):
+def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach_all="false", wheels=3, deny="", real_tag_gh=""):
     """release 잡의 첨부 단계 셸을 가짜 gh·가짜 create_tag.sh 로 실행. 호출 기록을 돌려준다."""
     step = next(s for s in steps(jobs()["release"]) if "name: Release 첨부" in s)
     for folder in ("bin", "wheels", "assets", ".workflows/scripts"):
@@ -378,14 +382,17 @@ def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach
     (tmp_path / "assets" / "install.sh").write_bytes(b"")
     log = tmp_path / "log"
     log.write_text("", encoding="utf-8")
-    (tmp_path / "bin" / "gh").write_text(FAKE_GH, encoding="utf-8")
+    (tmp_path / "bin" / "gh").write_text(FAKE_GH.replace('case "$1 $2"', real_tag_gh + 'case "$1 $2"', 1), encoding="utf-8")
     (tmp_path / "bin" / "gh").chmod(0o755)
     (tmp_path / ".workflows/scripts/create_tag.sh").write_text('echo "create_tag $*" >> "$GH_LOG"\n', encoding="utf-8")
+    names = ["workflows_guard.py"] + (["create_tag.sh"] if real_tag_gh else [])
+    for name in names:
+        shutil.copy(WF_DIR.parent.parent / "scripts" / name, tmp_path / ".workflows/scripts")
     env = {
         "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}", "GH_LOG": str(log),
         "GITHUB_REPOSITORY": "o/app", "TAG": "v1.0.0", "SHA": SHA, "CHANNEL": channel, "ARM64": "true",
         "WHEELS_PER_PLATFORM": "1", "NOTES": "", "ATTACH_FILES": "", "ASSET_DIR": "assets",
-        "ATTACH_ALL": attach_all, "CREATE_TAG": create_tag,
+        "ATTACH_ALL": attach_all, "CREATE_TAG": create_tag, "DENY": deny,
     }
     r = subprocess.run(
         [BASH, "-c", _run_block(step)], cwd=tmp_path, env=env, capture_output=True, text=True,
@@ -408,6 +415,28 @@ def test_release_does_not_tag_unless_asked(tmp_path, channel, create_tag):
     assert r.returncode == 0, r.stderr
     assert not any(c.startswith("create_tag") for c in calls)
     assert ("--verify-tag" in calls[1]) is (channel == "release")
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_denied_dev_release_explains_and_stops(tmp_path):
+    r, calls = _run_release_step(tmp_path, channel="dev", deny="1")
+    assert r.returncode == 1
+    assert r.stderr.startswith("HTTP 403") and "::error title=workflows-differ::" in r.stderr
+    assert not any(c.startswith("release upload") for c in calls)
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_denied_tag_explains_and_stops(tmp_path):
+    """가짜 대신 실제 create_tag.sh 로: 태그 객체까지 만들고 ref 에서 막힘(실측한 순서)."""
+    denied = """case "$*" in
+  *git/matching-refs*) exit 0 ;;
+  *git/refs*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
+esac
+"""
+    r, calls = _run_release_step(tmp_path, create_tag="true", real_tag_gh=denied)
+    assert r.returncode == 1
+    assert r.stderr.startswith("gh: Resource not accessible") and f"git tag -a v1.0.0 {SHA} -m v1.0.0" in r.stderr
+    assert not any(c.startswith("release create") for c in calls)
 
 
 @pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")

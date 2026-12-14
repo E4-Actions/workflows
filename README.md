@@ -37,6 +37,7 @@
 | `scripts/merge_head.sh` | 기준 커밋에 검사할 커밋을 합침 |
 | `scripts/git_mirror.py` | 비공개 git 의존을 로컬 사본으로 받아 의존성 설치 단계에서 토큰을 없앰 |
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
+| `scripts/workflows_guard.py` | 워크플로 파일이 기본 브랜치와 다른 커밋의 태그·Release 생성 제한(403) 확인과 할 일 안내 |
 | `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
 | `scripts/reuse_check.py` | 같은 커밋의 개발판 실행 대기와 재사용 판정·wheel 받기 |
 | `scripts/promote_wheel.py` | wheel·설치된 패키지의 판 번호만 교체하고 나머지가 그대로인지 대조 |
@@ -171,6 +172,17 @@ jobs:
   모든 플랫폼에 설치해 판·기동을 확인한 뒤 배포한다(pytest·`install_check` 는 개발판에서 통과했으므로 생략).
   개발판이 아직 만들어지는 중이면 `dev_wait_minutes`(기본 45, 최대 110)까지 기다린다. 개발판이 없거나 커밋·라벨·wheel 이 맞지 않으면
   이유를 실행 요약에 남기고 전체 빌드로 간다. `release/*` 와 태그 push 는 언제나 전체 빌드다.
+- **워크플로 파일이 기본 브랜치와 다른 커밋**에서는 수동 실행으로 정식판을 낼 수 없다(옛 판에서 갈라진 `release/*`, 실행 직전에 main 의 워크플로가 바뀐 경우).
+  GitHub 은 대상 커밋의 `.github/workflows/` 가 지금 기본 브랜치와 다르면 기본 토큰(`GITHUB_TOKEN`)으로 새 태그·Release 를 만들지 못하게 막고
+  (403 "Resource not accessible by integration"), 이 권한은 워크플로에서 줄 수 없다. 실행은 빌드 전에 멈추고 아래 명령을 판·커밋을 채워 알려 준다
+  (`dry_run` 은 요약에만 남김). 사람이 단 태그의 push 가 전체 빌드로 정식판을 낸다.
+
+  ```bash
+  git tag -a vX.Y.Z <40자 sha> -m vX.Y.Z
+  git push origin vX.Y.Z
+  ```
+
+  빌드 도중에 기본 브랜치의 워크플로가 바뀌면 Release 단계에서 403 으로 실패한다. 정식판은 같은 명령으로 내고, 개발판은 이어지는 main 빌드가 새로 만든다.
 - 중간에 실패하면 "실패한 job 만 다시 실행"을 쓴다. 정식 태그까지 달린 뒤의 전체 다시 실행은 이미 정식판인 커밋이라 거부된다.
 - 전체 빌드 순서: build → test·이미지 검사 병행 → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
 
