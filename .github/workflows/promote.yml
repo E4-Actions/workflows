@@ -1,0 +1,267 @@
+# main 빌드(개발판) 재사용: 정식판을 낼 커밋의 개발판을 확인하고 판 번호만 바꾼다. python-release.yml 이 부른다.
+#  1. wait: 같은 커밋의 개발판 실행이 돌고 있으면 끝나길 기다림(상한 초과면 재사용 안 함)
+#  2. check: 개발판 Release·이미지 확인 → wheel 의 판 교체 → `wheels-*` 아티팩트(빌드와 같은 이름)
+#  3. test·image 병행: 모든 플랫폼에 설치해 판·기동 확인, 이미지는 digest 로 고정한 개발판 위에 한 계층만 더해 확인
+# 태그·Release·이미지 태그는 만들지 않는다(호출 쪽이 publish 뒤에 함). 컴파일과 전체 시험은 하지 않는다.
+# 재사용할 수 없으면(개발판 없음·커밋 다름·조회 실패·그사이 지워짐) 실패가 아니라 출력 reused=false.
+# 판 교체나 확인이 실패하면 이 워크플로가 실패한다(전체 빌드로 넘어가지 않음).
+name: promote
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 정식판을 낼 커밋 sha(40자)
+        type: string
+        required: true
+      version:
+        description: 정식판 판(X.Y.Z)
+        type: string
+        required: true
+      dev_version:
+        description: 개발판 판(X.Y.Z.devN)
+        type: string
+        required: true
+      dev_label:
+        description: 개발판 표기(X.Y.Z.devN-g<sha7>). Release 태그이자 이미지 태그
+        type: string
+        required: true
+      config:
+        description: scripts/app_config.py 가 낸 설정 JSON
+        type: string
+        required: true
+      runner_light:
+        description: 기다리는 job 의 러너 라벨(필수)
+        type: string
+        required: true
+      runner_linux:
+        description: 확인·시험·이미지 job 의 러너 라벨(필수)
+        type: string
+        required: true
+      runner_windows:
+        description: Windows 시험 job 의 러너 라벨(필수)
+        type: string
+        required: true
+      dev_wait_minutes:
+        description: 같은 커밋의 개발판 실행을 기다릴 상한(분, 최대 110)
+        type: number
+        default: 45
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v1
+    outputs:
+      reused:
+        description: true 면 `wheels-*` 아티팩트와 image_digests 가 준비됨. 아니면 전체 빌드 필요
+        value: ${{ jobs.check.outputs.reuse == 'true' && jobs.image.outputs.gone != 'true' }}
+      image_digests:
+        description: 플랫폼 → 확인한 정식판 이미지 digest(JSON, 이미지가 없으면 빈 값)
+        value: ${{ jobs.image.outputs.digests }}
+
+# 기본은 읽기만
+permissions:
+  contents: read
+
+jobs:
+  wait:
+    runs-on: ${{ inputs.runner_light }}
+    # 기다림 상한(dev_wait_minutes, 최대 110)보다 길게
+    timeout-minutes: 120
+    # 실행 목록 조회
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.wait.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - name: 같은 커밋의 개발판 실행 대기
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.ref }}
+          RUN_ID: ${{ github.run_id }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          LIMIT: ${{ inputs.dev_wait_minutes }}
+        run: |
+          python3 .workflows/scripts/reuse_check.py wait --run-id "$RUN_ID" --sha "$SHA" --branch "$BRANCH" \
+            --limit-minutes "$LIMIT" --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: wait
+    if: needs.wait.outputs.reuse == 'true'
+    runs-on: ${{ inputs.runner_linux }}
+    # wheel 몇 개를 받아 판만 바꿈. 실측 전 어림 2~3분
+    timeout-minutes: 15
+    # Release 읽기, 이미지 정보 읽기
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      reuse: ${{ steps.check.outputs.reuse }}
+      image_sources: ${{ steps.check.outputs.image_sources }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - uses: docker/setup-buildx-action@v3
+        if: fromJSON(inputs.config).image != ''
+
+      - uses: docker/login-action@v3
+        if: fromJSON(inputs.config).image != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: 개발판 확인·wheel 받기
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIG: ${{ inputs.config }}
+          SHA: ${{ inputs.ref }}
+          LABEL: ${{ inputs.dev_label }}
+          VERSION: ${{ inputs.dev_version }}
+        run: |
+          python3 .workflows/scripts/reuse_check.py check --sha "$SHA" --label "$LABEL" --version "$VERSION" --out dev-wheels \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: wheel 판 교체
+        if: steps.check.outputs.reuse == 'true'
+        env:
+          OLD: ${{ inputs.dev_version }}
+          NEW: ${{ inputs.version }}
+        run: |
+          set -eu
+          for dir in dev-wheels/*/; do
+            python3 .workflows/scripts/promote_wheel.py wheel --from "$OLD" --to "$NEW" --out "wheels/$(basename "$dir")" "$dir"*.whl
+          done
+          ls -l wheels/*
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.reuse == 'true'
+        with:
+          name: wheels-Windows
+          path: wheels/wheels-Windows/*.whl
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.reuse == 'true'
+        with:
+          name: wheels-Linux
+          path: wheels/wheels-Linux/*.whl
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.reuse == 'true' && fromJSON(inputs.config).linux_arm64
+        with:
+          name: wheels-Linux-arm64
+          path: wheels/wheels-Linux-arm64/*.whl
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  # 설치·판·확장 모듈·기동만 확인(pytest 는 개발판에서 통과함)
+  test:
+    needs: check
+    if: needs.check.outputs.reuse == 'true'
+    uses: ./.github/workflows/python-wheels.yml
+    # 안쪽 release job 의 선언까지 시작 전에 검사됨(stage: test 라 돌지 않음)
+    permissions:
+      contents: write
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      stage: test
+      quick_test: true
+      ref: ${{ inputs.ref }}
+      version: ${{ inputs.version }}
+      channel: release
+      release_tag: v${{ inputs.version }}
+      runner_linux: ${{ inputs.runner_linux }}
+      runner_windows: ${{ inputs.runner_windows }}
+      runner_dist: ${{ inputs.runner_linux }}
+      python_version: ${{ fromJSON(inputs.config).python_version }}
+      uv_version: ${{ fromJSON(inputs.config).uv_version }}
+      build_script: ${{ fromJSON(inputs.config).build_script }}
+      packages: ${{ fromJSON(inputs.config).packages }}
+      linux_arm64: ${{ fromJSON(inputs.config).linux_arm64 }}
+      install_args: ${{ fromJSON(inputs.config).install_args }}
+      pre_build: ${{ fromJSON(inputs.config).prepare }}
+      smoke_command: ${{ fromJSON(inputs.config).smoke }}
+
+  image:
+    needs: check
+    if: needs.check.outputs.reuse == 'true' && fromJSON(inputs.config).image != ''
+    runs-on: ${{ inputs.runner_linux }}
+    # 이미지 받기(수 GB 가능) + 한 계층 + 확인. 실측 전 어림 5분
+    timeout-minutes: 30
+    # digest 로 올리기(태그는 달지 않음)
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      gone: ${{ steps.promote.outputs.gone }}
+      digests: ${{ steps.promote.outputs.digests }}
+    steps:
+      # image_check 스크립트가 저장소에 있으므로 체크아웃
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: binfmt 확인(linux/arm64)
+        if: fromJSON(inputs.config).linux_arm64
+        run: |
+          set -eu
+          if ! docker buildx inspect --bootstrap | grep -E '^Platforms:' | grep -q 'linux/arm64'; then
+            echo "::error title=binfmt::buildx 가 linux/arm64 를 지원하지 않음: 이 러너 호스트에 qemu-user-static 이 없거나 binfmt_misc 에 qemu-aarch64 가 등록되지 않았다"
+            exit 1
+          fi
+
+      - name: 판 교체·확인
+        id: promote
+        env:
+          IMAGE: ${{ fromJSON(inputs.config).image }}
+          SOURCES: ${{ needs.check.outputs.image_sources }}
+          DIST: ${{ fromJSON(inputs.config).dist_name }}
+          OLD: ${{ inputs.dev_version }}
+          NEW: ${{ inputs.version }}
+          VERIFY: ${{ fromJSON(inputs.config).image_check }}
+        run: |
+          python3 .workflows/scripts/promote_image.py build --image "$IMAGE" --sources "$SOURCES" --dist "$DIST" \
+            --from "$OLD" --to "$NEW" --verify "$VERIFY" --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"

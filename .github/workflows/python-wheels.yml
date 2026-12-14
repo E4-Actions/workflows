@@ -8,6 +8,8 @@
 # `docker run --platform linux/arm64` 로 돈다(JS 액션은 호스트, 시험 명령만 컨테이너 안). 호스트에 binfmt(qemu-user-static) 필요.
 # stage: all(전부) · build(입력 검사·빌드만) · finish(같은 실행의 아티팩트로 시험·Release·배포). 나눠 부르면 호출 쪽에서
 # build 를 먼저 부르고, 그 결과(wheel)로 이미지 빌드 등을 병행한 뒤 finish 를 부른다(같은 워크플로 실행 안이어야 아티팩트를 받는다).
+# finish 는 다시 test(설치본 시험만)와 publish(Release·배포만)로 나눌 수 있다. publish 는 시험 결과를 보지 않으므로
+# 시험 통과를 확인한 뒤에 부르는 것은 호출 쪽 책임이다(python-release.yml 이 그렇게 부른다).
 name: python-wheels
 
 on:
@@ -98,9 +100,21 @@ on:
         type: string
         required: true
       stage:
-        description: "all(전부, 기본) · build(입력 검사·빌드·아티팩트 업로드만) · finish(같은 실행의 아티팩트로 시험·Release·배포). 나눠 부르면 각각 다른 동시 실행 묶음을 쓴다"
+        description: "all(전부, 기본) · build(입력 검사·빌드·아티팩트 업로드만) · finish(같은 실행의 아티팩트로 시험·Release·배포) · test(finish 의 시험만) · publish(finish 의 Release·배포만. 시험 통과 확인은 호출 쪽 몫). 나눠 부르면 각각 다른 동시 실행 묶음을 쓴다"
         type: string
         default: all
+      create_tag:
+        description: "true 면 정식판 Release 를 만들기 직전에 ref 커밋에 주석 태그 release_tag 를 단다(기본 토큰 사용, 같은 커밋의 태그가 있으면 그대로 씀). false 면 태그가 이미 있어야 함"
+        type: boolean
+        default: false
+      quick_test:
+        description: "true 면 시험 잡이 설치·판 번호·확장 모듈·smoke_command 만 확인하고 pytest 와 post_install 은 건너뜀(이미 시험한 wheel 의 판 번호만 바꿨을 때)"
+        type: boolean
+        default: false
+      attach_all_assets:
+        description: "true 면 prepare_assets 가 ASSET_DIR 바로 아래에 만든 파일을 모두 첨부(attach_files 에 따로 적지 않아도 됨)"
+        type: boolean
+        default: false
       linux_arm64:
         description: "true 면 Linux wheel 을 aarch64 로도 만들고(빌드 스크립트에 --arch x86_64 --arch aarch64) linux/arm64 컨테이너에서 시험. 아티팩트 wheels-Linux-arm64"
         type: boolean
@@ -238,7 +252,7 @@ jobs:
         run: |
           set -eu
           fail() { echo "입력 오류: $1" >&2; exit 1; }
-          case "$STAGE" in all | build | finish) ;; *) fail "stage 는 all·build·finish: $STAGE" ;; esac
+          case "$STAGE" in all | build | finish | test | publish) ;; *) fail "stage 는 all·build·finish·test·publish: $STAGE" ;; esac
           printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || fail "ref 는 40자 커밋 sha 여야 함: $REF"
           case "$CHANNEL" in
             dev)
@@ -301,7 +315,7 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     needs: check-inputs
-    if: ${{ inputs.stage != 'finish' }}
+    if: ${{ inputs.stage == 'all' || inputs.stage == 'build' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
     strategy:
@@ -459,6 +473,8 @@ jobs:
           path: dist/wheels/*.whl
           if-no-files-found: error
           retention-days: 14
+          # 재실행이나 다시 쓰기(promote)에서 전체 빌드로 바꾼 실행은 같은 이름이 이미 있을 수 있음
+          overwrite: true
 
       - name: 아티팩트 올리기(aarch64)
         if: runner.os == 'Linux' && inputs.linux_arm64
@@ -468,12 +484,14 @@ jobs:
           path: dist/wheels-arm64/*.whl
           if-no-files-found: error
           retention-days: 14
+          # 재실행이나 다시 쓰기(promote)에서 전체 빌드로 바꾼 실행은 같은 이름이 이미 있을 수 있음
+          overwrite: true
 
-  # stage=build 는 시험을 건너뛰고, stage=finish 는 build 가 건너뛰어졌어도(같은 실행의 아티팩트 사용) 돈다
+  # stage=build·publish 는 시험을 건너뛰고, stage=finish·test 는 build 가 건너뛰어졌어도(같은 실행의 아티팩트 사용) 돈다
   test:
     name: test (${{ matrix.os }})
     needs: [check-inputs, build]
-    if: ${{ !cancelled() && inputs.stage != 'build' && needs.check-inputs.result == 'success' && (inputs.stage == 'finish' || needs.build.result == 'success') }}
+    if: ${{ !cancelled() && inputs.stage != 'build' && inputs.stage != 'publish' && needs.check-inputs.result == 'success' && (inputs.stage == 'test' || inputs.stage == 'finish' || needs.build.result == 'success') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.test_timeout_minutes }}
     strategy:
@@ -544,6 +562,7 @@ jobs:
           UV_PYTHON_DOWNLOADS: never
           PYTHON_PATH: ${{ steps.py.outputs.python-path || steps.pyw.outputs.python-path }}
           INSTALL_ARGS: ${{ inputs.install_args }}
+          QUICK_TEST: ${{ inputs.quick_test }}
         run: |
           set -eu
           ls wheels
@@ -553,8 +572,28 @@ jobs:
           echo "VENV_BIN=$bin" >> "$GITHUB_ENV"
           # shellcheck disable=SC2086
           uv pip install --python "$py" $INSTALL_ARGS wheels/*.whl
+          if [ "$QUICK_TEST" = true ]; then exit 0; fi
           uv export --frozen --only-dev --no-emit-project --no-hashes -q -o dev-requirements.txt
           uv pip install --python "$py" -r dev-requirements.txt
+
+      # 판 번호를 바꾼 wheel: 설치된 패키지 정보의 판이 기대와 같아야 함(arm64_test.sh 와 같은 내용)
+      - name: 설치본 판 확인
+        if: inputs.quick_test
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          "$VENV_PY" - <<'PY'
+          import importlib.metadata as metadata
+          import os
+          import pathlib
+
+          version = os.environ["VERSION"]
+          names = [p.name.split("-")[0] for p in pathlib.Path("wheels").glob(f"*-{version}-*.whl")]
+          got = {name: metadata.version(name) for name in names}
+          assert got and set(got.values()) == {version}, (version, got)
+          print("installed", got)
+          PY
 
       - name: 모든 모듈이 확장 모듈인지 확인
         shell: bash
@@ -581,6 +620,7 @@ jobs:
 
       # 설치본 대상 시험: 소스 폴더(src)가 import 경로에 끼지 않게 tests 만 옮겨 실행
       - name: pytest(설치본)
+        if: ${{ !inputs.quick_test }}
         shell: bash
         env:
           MARKERS: ${{ matrix.markers }}
@@ -606,7 +646,7 @@ jobs:
         run: bash -c "$HOOK"
 
       - name: post_install 훅
-        if: inputs.post_install != ''
+        if: inputs.post_install != '' && !inputs.quick_test
         shell: bash
         env:
           HOOK: ${{ inputs.post_install }}
@@ -617,7 +657,7 @@ jobs:
   test-arm64:
     name: test (linux-arm64)
     needs: [check-inputs, build]
-    if: ${{ !cancelled() && inputs.linux_arm64 && inputs.stage != 'build' && needs.check-inputs.result == 'success' && (inputs.stage == 'finish' || needs.build.result == 'success') }}
+    if: ${{ !cancelled() && inputs.linux_arm64 && inputs.stage != 'build' && inputs.stage != 'publish' && needs.check-inputs.result == 'success' && (inputs.stage == 'test' || inputs.stage == 'finish' || needs.build.result == 'success') }}
     runs-on: ${{ inputs.runner_linux }}
     timeout-minutes: ${{ inputs.test_timeout_minutes }}
     env:
@@ -676,19 +716,22 @@ jobs:
           PRE_BUILD: ${{ inputs.pre_build }}
           SMOKE_COMMAND: ${{ inputs.smoke_command }}
           POST_INSTALL: ${{ inputs.post_install }}
+          QUICK_TEST: ${{ inputs.quick_test }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -eu
           # GITHUB_* 는 러너가 env: 값을 덮어쓰므로 컨테이너 안 경로를 -e 에 값으로 준다
           docker run --rm --platform linux/arm64 -v "$PWD:/work" -w /work \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -e UV_VERSION -e PY_DIR -e PACKAGES -e INSTALL_ARGS -e MARKERS -e EXTRA_FILES \
-            -e PRE_BUILD -e SMOKE_COMMAND -e POST_INSTALL \
+            -e PRE_BUILD -e SMOKE_COMMAND -e POST_INSTALL -e QUICK_TEST -e VERSION \
             -e RELEASE_TAG -e ALL_WHEELS_DIR -e GH_TOKEN -e GITHUB_WORKSPACE=/work \
             --entrypoint bash "$ARM64_IMAGE" /work/.workflows/scripts/arm64_test.sh
 
   release:
     needs: [check-inputs, build, test, test-arm64]
-    if: ${{ !cancelled() && inputs.stage != 'build' && needs.check-inputs.result == 'success' && needs.test.result == 'success' && (needs.test-arm64.result == 'success' || needs.test-arm64.result == 'skipped') }}
+    # stage=publish 만 시험이 건너뛰어진 채로 돈다(호출 쪽이 같은 실행의 stage=test 통과를 확인)
+    if: ${{ !cancelled() && inputs.stage != 'build' && inputs.stage != 'test' && needs.check-inputs.result == 'success' && (inputs.stage == 'publish' || (needs.test.result == 'success' && (needs.test-arm64.result == 'success' || needs.test-arm64.result == 'skipped'))) }}
     runs-on: ${{ inputs.runner_linux }}
     timeout-minutes: 10
     # Release 생성·파일 첨부
@@ -744,6 +787,8 @@ jobs:
         shell: bash
         env:
           ATTACH_FILES: ${{ inputs.attach_files }}
+          ATTACH_ALL: ${{ inputs.attach_all_assets }}
+          CREATE_TAG: ${{ inputs.create_tag }}
         run: |
           set -eu
           shopt -s nullglob
@@ -757,17 +802,30 @@ jobs:
           [ "$n" -eq "$want" ] || { echo "wheel 수 $n 개(기대 $want 개). stage=finish 면 build 단계를 같은 실행에서 먼저 불렀는지 확인" >&2; exit 1; }
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             notes="${NOTES:-Cython 확장 모듈 wheel(Windows·Linux)과 첨부 파일}"
+            # 빌드 도중 기본 브랜치의 워크플로 파일이 바뀌면 새 태그를 만들 수 없음(403): 원래 오류 뒤에 할 일을 덧붙임
+            guard=(python3 .workflows/scripts/workflows_guard.py run --channel "$CHANNEL" --tag "$TAG" --sha "$SHA" --)
             if [ "$CHANNEL" = dev ]; then
               # 개발판: 태그가 없으므로 고정 sha 에 만들어 프리릴리스로
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
+              "${guard[@]}" gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
             else
-              # 정식판: cut-release 가 만든 태그를 확인만 함
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes"
+              # latest 는 가장 높은 정식판만(GitHub 기본값은 옛 판 패치에도 붙음). 조회가 실패하면 태그를 달기 전에 멈춤
+              released=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+              highest=$(printf '%s\n' "$released" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+              latest=false
+              if [ "$highest" = "$TAG" ]; then latest=true; fi
+              # 정식판: create_tag 면 여기서 태그를 달고(앞 단계가 실패하면 태그도 없음), 아니면 이미 있는 태그를 확인만 함
+              if [ "$CREATE_TAG" = true ]; then "${guard[@]}" bash .workflows/scripts/create_tag.sh "$TAG" "$SHA"; fi
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" --title "$TAG" --notes "$notes"
             fi
           fi
           while IFS= read -r f; do
             if [ -n "$f" ]; then files+=("$f"); fi
           done <<< "$ATTACH_FILES"
+          if [ "$ATTACH_ALL" = true ]; then
+            for f in "$ASSET_DIR"/*; do
+              if [ -f "$f" ]; then files+=("$f"); fi
+            done
+          fi
           gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   # 배포 복사 전용 잡. 호출자 코드(pre_build·prepare_assets·post_install·smoke_command 훅, 호출자 checkout)가 전혀 돌지 않는

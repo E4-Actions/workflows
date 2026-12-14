@@ -1,0 +1,331 @@
+# 개발판·정식판 릴리스의 전체 순서(CD). 프로그램 저장소에는 시작 조건·권한·secret 만 적은 짧은 호출 파일과
+# 설정 파일(.github/config/build.toml·test.toml·release.toml)만 두고, 순서는 이 파일 한 곳에서 바꾼다.
+#  - 기본 브랜치 push: 개발판 Release `X.Y.Z.devN-g<sha7>` 와 이미지 `<그 표기>`·`edge`, 오래된 개발판 정리
+#  - 수동 실행(dry_run=false, 기본 브랜치나 release/*): 다음 정식판. 태그는 확인이 모두 끝난 뒤 Release 직전에 단다
+#  - 수동 실행(dry_run=true): 다음 판과 설정만 확인
+#  - vX.Y.Z 태그 push: 그 커밋을 전체 빌드해 정식판
+# 순서: build → test 와 image-check 병행 → publish(태그 → Release → 공개 배포) → image(push) → prune(개발판만)
+# 기본 브랜치에서 낸 정식판은 다시 빌드하지 않음: promote(같은 커밋의 개발판을 확인해 판 번호만 교체) → publish → image-tag.
+#  개발판이 없거나 맞지 않으면 이유를 실행 요약에 남기고 위의 전체 빌드로 진행. 판 교체·확인이 실패하면 멈춤
+# 안쪽 부품은 `./` 로 부른다: 이 파일과 같은 커밋의 파일이 쓰인다. 보조 스크립트만 workflows_ref 로 받는다.
+# 러너: 가벼운 일은 호출 저장소 변수 RUNNER_LIGHT, 나머지는 변수 ARC_STATUS_URL 이 답하는 역할별 라벨.
+# 호출 job 의 권한: contents: write, packages: write, actions: read(같은 커밋의 개발판 실행 조회).
+#  이미지가 없어도 모두 필요: 건너뛰는 job 의 권한까지 시작 전에 검사되고 모자라면 startup_failure
+name: python-release
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: 수동 실행에서 true 면 다음 판과 설정만 확인하고 아무것도 올리지 않음(push 로 시작하면 무시)
+        type: boolean
+        default: true
+      dev_wait_minutes:
+        description: 정식판을 낼 때 같은 커밋의 개발판 실행이 끝나길 기다릴 상한(분, 최대 110). 넘으면 전체 빌드
+        type: number
+        default: 45
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v1
+    secrets:
+      dist_app_id:
+        description: 공개 배포 저장소에 쓰는 GitHub App 의 App ID(release.toml 에 public_repo 가 있으면 필수)
+        required: false
+      dist_app_private_key:
+        description: 그 GitHub App 의 개인 키(PEM 전문. public_repo 가 있으면 필수)
+        required: false
+
+# 기본은 소스 읽기만. 올리는 job 만 필요한 권한을 더한다
+permissions:
+  contents: read
+
+# 정식판은 개발판과 다른 묶음: 묶음마다 대기 실행은 하나뿐이라 같은 묶음이면 다음 병합이 대기 중인 정식판을 취소한다.
+# 호출 파일에는 concurrency 를 두지 않는다(github.ref 로 묶으면 개발판과 정식판이 다시 한 묶음이 됨)
+concurrency:
+  group: python-release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && github.run_id || format('cut-{0}', github.ref)) || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ${{ vars.RUNNER_LIGHT }}
+    # 전체 기록 받기 + 판 계산 + 설정 검사. 실측 전 어림 1~2분
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      dev_label: ${{ steps.plan.outputs.dev_label }}
+      dev_version: ${{ steps.plan.outputs.dev_version }}
+      config: ${{ steps.config.outputs.config }}
+      runner_linux: ${{ fromJSON(steps.pick.outputs.map || '{}').linux }}
+      runner_windows: ${{ fromJSON(steps.pick.outputs.map || '{}')[fromJSON(steps.config.outputs.config || '{}').windows_runner] }}
+    steps:
+      # 판 계산은 전체 기록과 태그가 필요
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      # 설정 읽기에 tomllib(Python 3.11 이상) 필요
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 설정 검사
+        id: config
+        run: python3 .workflows/scripts/app_config.py --repo . --github-output "$GITHUB_OUTPUT"
+
+      - id: version
+        uses: ./.workflows/actions/version
+
+      - name: 할 일 결정
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SHA: ${{ github.sha }}
+          NEXT: ${{ steps.version.outputs.next }}
+          PYTHON: ${{ steps.version.outputs.python }}
+          LABEL: ${{ steps.version.outputs.label }}
+          IS_RELEASE: ${{ steps.version.outputs.is_release }}
+        run: python3 .workflows/scripts/release_plan.py --repo . --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+      - id: pick
+        uses: ./.workflows/actions/pick-runner
+        with:
+          status_url: ${{ vars.ARC_STATUS_URL }}
+
+  # 같은 커밋의 개발판을 확인해 판 번호만 교체(컴파일·전체 시험 없음). 재사용할 수 없으면 성공하고 reused=false
+  promote:
+    needs: plan
+    if: needs.plan.outputs.reuse == 'true'
+    uses: ./.github/workflows/promote.yml
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      dev_wait_minutes: ${{ inputs.dev_wait_minutes }}
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      dev_version: ${{ needs.plan.outputs.dev_version }}
+      dev_label: ${{ needs.plan.outputs.dev_label }}
+      config: ${{ needs.plan.outputs.config }}
+      runner_light: ${{ vars.RUNNER_LIGHT }}
+      runner_linux: ${{ needs.plan.outputs.runner_linux }}
+      runner_windows: ${{ needs.plan.outputs.runner_windows }}
+
+  # promote 가 실패했으면 빌드로 넘어가지 않음
+  build:
+    needs: [plan, promote]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' &&
+      (needs.promote.result == 'skipped' || (needs.promote.result == 'success' && needs.promote.outputs.reused != 'true')) }}
+    uses: ./.github/workflows/python-wheels.yml
+    # 안쪽 release job 의 선언(contents: write)까지 시작 전에 검사됨
+    permissions:
+      contents: write
+    secrets:
+      dist_app_id: ${{ secrets.dist_app_id }}
+      dist_app_private_key: ${{ secrets.dist_app_private_key }}
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      stage: build
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      release_tag: ${{ needs.plan.outputs.tag }}
+      runner_linux: ${{ needs.plan.outputs.runner_linux }}
+      runner_windows: ${{ needs.plan.outputs.runner_windows }}
+      runner_dist: ${{ needs.plan.outputs.runner_linux }}
+      python_version: ${{ fromJSON(needs.plan.outputs.config).python_version }}
+      uv_version: ${{ fromJSON(needs.plan.outputs.config).uv_version }}
+      build_script: ${{ fromJSON(needs.plan.outputs.config).build_script }}
+      packages: ${{ fromJSON(needs.plan.outputs.config).packages }}
+      linux_arm64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+      # 공개 배포 입력·App 문제를 빌드 전에 잡는다
+      dist_repo: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
+      dist_expect: ${{ fromJSON(needs.plan.outputs.config).public_expect }}
+      dist_smoke: ${{ fromJSON(needs.plan.outputs.config).public_check }}
+      dist_branch_files: ${{ fromJSON(needs.plan.outputs.config).public_main_files }}
+
+  test:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    uses: ./.github/workflows/python-wheels.yml
+    permissions:
+      contents: write
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      stage: test
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      release_tag: ${{ needs.plan.outputs.tag }}
+      runner_linux: ${{ needs.plan.outputs.runner_linux }}
+      runner_windows: ${{ needs.plan.outputs.runner_windows }}
+      runner_dist: ${{ needs.plan.outputs.runner_linux }}
+      python_version: ${{ fromJSON(needs.plan.outputs.config).python_version }}
+      uv_version: ${{ fromJSON(needs.plan.outputs.config).uv_version }}
+      build_script: ${{ fromJSON(needs.plan.outputs.config).build_script }}
+      packages: ${{ fromJSON(needs.plan.outputs.config).packages }}
+      linux_arm64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+      pytest_marker_linux: ${{ fromJSON(needs.plan.outputs.config).markers }}
+      pytest_marker_windows: ${{ fromJSON(needs.plan.outputs.config).markers_windows }}
+      pytest_extra_files: ${{ fromJSON(needs.plan.outputs.config).extra_files }}
+      install_args: ${{ fromJSON(needs.plan.outputs.config).install_args }}
+      pre_build: ${{ fromJSON(needs.plan.outputs.config).prepare }}
+      smoke_command: ${{ fromJSON(needs.plan.outputs.config).smoke }}
+      post_install: ${{ fromJSON(needs.plan.outputs.config).install_check }}
+
+  # 빌드 입력(platforms·wheels_artifact_*·test_target)은 아래 image 와 같아야 캐시로 검증한 이미지가 그대로 올라간다
+  image-check:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: false
+      runner: ${{ needs.plan.outputs.runner_linux }}
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      label: ${{ needs.plan.outputs.tag }}
+      channel: ${{ needs.plan.outputs.channel }}
+      image: ${{ fromJSON(needs.plan.outputs.config).image }}
+      platforms: ${{ fromJSON(needs.plan.outputs.config).image_platforms }}
+      wheels_artifact_amd64: wheels-Linux
+      wheels_artifact_arm64: ${{ fromJSON(needs.plan.outputs.config).image_wheels_arm64 }}
+      test_target: test
+      verify_command: ${{ fromJSON(needs.plan.outputs.config).image_check != '' && format('VERSION={1} {0} "$IMAGE_TAG" {1}', fromJSON(needs.plan.outputs.config).image_check, needs.plan.outputs.version) || '' }}
+
+  # 시험·이미지 검사(재사용이면 promote 의 확인)가 모두 통과한 뒤에만 태그·Release·공개 배포
+  publish:
+    needs: [plan, promote, build, test, image-check]
+    if: >-
+      ${{ !cancelled() &&
+      ((needs.promote.result == 'success' && needs.promote.outputs.reused == 'true') ||
+      (needs.test.result == 'success' &&
+      (needs.image-check.result == 'success' || (needs.image-check.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')))) }}
+    uses: ./.github/workflows/python-wheels.yml
+    permissions:
+      contents: write
+    secrets:
+      dist_app_id: ${{ secrets.dist_app_id }}
+      dist_app_private_key: ${{ secrets.dist_app_private_key }}
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      stage: publish
+      create_tag: ${{ needs.plan.outputs.create_tag == 'true' }}
+      attach_all_assets: true
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      channel: ${{ needs.plan.outputs.channel }}
+      release_tag: ${{ needs.plan.outputs.tag }}
+      runner_linux: ${{ needs.plan.outputs.runner_linux }}
+      runner_windows: ${{ needs.plan.outputs.runner_windows }}
+      runner_dist: ${{ needs.plan.outputs.runner_linux }}
+      python_version: ${{ fromJSON(needs.plan.outputs.config).python_version }}
+      uv_version: ${{ fromJSON(needs.plan.outputs.config).uv_version }}
+      build_script: ${{ fromJSON(needs.plan.outputs.config).build_script }}
+      packages: ${{ fromJSON(needs.plan.outputs.config).packages }}
+      linux_arm64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+      prepare_assets: ${{ fromJSON(needs.plan.outputs.config).assets }}
+      release_notes: ${{ needs.plan.outputs.channel == 'dev' && fromJSON(needs.plan.outputs.config).notes_dev || fromJSON(needs.plan.outputs.config).notes_release }}
+      dist_repo: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
+      dist_expect: ${{ fromJSON(needs.plan.outputs.config).public_expect }}
+      dist_smoke: ${{ fromJSON(needs.plan.outputs.config).public_check }}
+      dist_branch_files: ${{ fromJSON(needs.plan.outputs.config).public_main_files }}
+
+  # 검증은 image-check 가 끝냈으므로 같은 캐시로 올리기만 한다
+  image:
+    needs: [plan, build, image-check, publish]
+    if: ${{ !cancelled() && needs.image-check.result == 'success' && needs.publish.result == 'success' }}
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: true
+      skip_checks: true
+      runner: ${{ needs.plan.outputs.runner_linux }}
+      ref: ${{ github.sha }}
+      version: ${{ needs.plan.outputs.version }}
+      label: ${{ needs.plan.outputs.tag }}
+      channel: ${{ needs.plan.outputs.channel }}
+      image: ${{ fromJSON(needs.plan.outputs.config).image }}
+      platforms: ${{ fromJSON(needs.plan.outputs.config).image_platforms }}
+      wheels_artifact_amd64: wheels-Linux
+      wheels_artifact_arm64: ${{ fromJSON(needs.plan.outputs.config).image_wheels_arm64 }}
+      test_target: test
+      verify_command: ${{ fromJSON(needs.plan.outputs.config).image_check != '' && format('VERSION={1} {0} "$IMAGE_TAG" {1}', fromJSON(needs.plan.outputs.config).image_check, needs.plan.outputs.version) || '' }}
+
+  # 재사용 경로: promote 가 확인한 digest 에 태그만 단다
+  image-tag:
+    needs: [plan, promote, publish]
+    if: >-
+      ${{ !cancelled() && needs.promote.result == 'success' && needs.promote.outputs.reused == 'true' &&
+      needs.publish.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    # 매니페스트만 올림. 실측 전 어림 1분
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # docker-image.yml 의 정식판 태그와 같은 이름(v<판>, sha-<7자>)
+      - name: 이미지 태그
+        env:
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          DIGESTS: ${{ needs.promote.outputs.image_digests }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: python3 .workflows/scripts/promote_image.py tag --image "$IMAGE" --digests "$DIGESTS" --tag "$TAG" --tag "sha-${SHA:0:7}"
+
+  prune:
+    needs: [plan, publish, image]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.mode == 'dev' && needs.publish.result == 'success' &&
+      (needs.image.result == 'success' || (needs.image.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')) }}
+    uses: ./.github/workflows/prune-dev.yml
+    permissions:
+      contents: write
+      packages: write
+    with:
+      workflows_ref: ${{ inputs.workflows_ref }}
+      runner: ${{ needs.plan.outputs.runner_linux }}
+      keep: ${{ fromJSON(needs.plan.outputs.config).keep_dev }}
+      dry_run: false
+      image: ${{ fromJSON(needs.plan.outputs.config).image }}
+      owner_type: orgs

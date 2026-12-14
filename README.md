@@ -21,6 +21,9 @@
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
 | `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 실패 |
+| `.github/workflows/python-release.yml` | 개발판·정식판 릴리스의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
+| `.github/workflows/python-ci.yml` | PR 검사와 자동 병합(CI). 기본 브랜치에서 돌면 병합 큐, 작업 브랜치에서 돌면 검사만 |
+| `.github/workflows/ci-wake.yml` | PR 이벤트로 병합 큐를 깨움 |
 | `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
 | `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
@@ -29,6 +32,17 @@
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
+| `scripts/app_config.py` | 프로그램 저장소의 `.github/config/{build,test,release}.toml` 검사 → 워크플로 입력 JSON |
+| `scripts/merge_queue.py` | 병합 큐의 고르기(`pick`)와 결과 기록·병합(`finish`) |
+| `scripts/merge_head.sh` | 기준 커밋에 검사할 커밋을 합침 |
+| `scripts/git_mirror.py` | 비공개 git 의존을 로컬 사본으로 받아 의존성 설치 단계에서 토큰을 없앰 |
+| `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
+| `scripts/workflows_guard.py` | 워크플로 파일이 기본 브랜치와 다른 커밋의 태그·Release 생성 제한(403) 확인과 할 일 안내 |
+| `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
+| `scripts/reuse_check.py` | 같은 커밋의 개발판 실행 대기와 재사용 판정·wheel 받기 |
+| `scripts/promote_wheel.py` | wheel·설치된 패키지의 판 번호만 교체하고 나머지가 그대로인지 대조 |
+| `scripts/promote_image.py` | 개발판 이미지에 판 교체 계층 하나를 더해 digest 로 올리고 확인, 마지막에 태그 |
+| `scripts/create_tag.sh` | Release 직전의 정식 주석 태그 생성(같은 커밋이면 통과, 다른 커밋이면 실패) |
 | `scripts/retag_wheels.py` | 교차 컴파일한 aarch64 wheel 에 manylinux 태그를 붙임. x86_64 auditwheel 이 aarch64 대상을 거부해 repair 대신 `readelf` 로 외부 라이브러리가 libc 계열뿐이고 glibc 요구가 태그 이하인지 확인한 뒤 `wheel tags` 로 태그만 바꾼다(`wheel==0.48.0`) |
 | `scripts/arm64_test.sh` | `python-wheels` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
@@ -113,6 +127,201 @@ jobs:
 
 남는 위험: 고른 직후 상태 쪽이 죽으면 그 run 은 queued 로 남는다(재실행). 공용 워크플로(`python-wheels`·`docker-image`·`cut-release`·`prune-dev`·`pr-title`·`dist-smoke`)의 러너 입력은 필수라, 빠뜨리면 GitHub 러너로 조용히 넘어가지 않고 호출이 바로 실패한다.
 
+## python-release
+
+릴리스 흐름 전체를 이 저장소에 두고, 프로그램 저장소에는 시작 조건·권한·secret 전달만 적은 호출 파일과 설정 파일만 둔다.
+순서를 바꾸거나 단계를 더할 때 프로그램 저장소를 고치지 않는다.
+
+```yaml
+name: release
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'release (dry run)' || '' }}
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: true 면 아무것도 올리지 않고 다음 판만 확인
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: E4-Actions/workflows/.github/workflows/python-release.yml@v1
+    permissions:
+      contents: write   # 태그·Release
+      packages: write   # 이미지(없는 저장소도 필요: 건너뛰는 job 의 권한까지 시작 전에 검사됨)
+      actions: read     # 같은 커밋의 개발판 실행이 끝났는지 조회
+    with:
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      workflows_ref: v1 # 위 `@` 값과 같게
+    secrets:
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+```
+
+- 호출 파일에 `concurrency` 를 두지 않는다. 동시 실행 묶음은 공용 쪽이 정한다(개발판과 정식판이 다른 묶음).
+- 호출 저장소 변수: `RUNNER_LIGHT`(가벼운 job 의 러너 라벨), `ARC_STATUS_URL`(역할 → 러너 라벨 주소). 선택 `QUAY_MIRROR`·`BUILD_CACHE`.
+- 정식판은 기본 브랜치나 `release/*` 에서 `dry_run=false` 로 수동 실행한다. 태그는 시험·이미지 검사가 끝난 뒤 Release 직전에 단다.
+- 기본 브랜치에서 내는 정식판은 다시 빌드하지 않는다. 같은 커밋의 개발판(Release·이미지)을 확인해 패키지 정보란의 판 번호만 바꾸고,
+  모든 플랫폼에 설치해 판·기동을 확인한 뒤 배포한다(pytest·`install_check` 는 개발판에서 통과했으므로 생략).
+  개발판이 아직 만들어지는 중이면 `dev_wait_minutes`(기본 45, 최대 110)까지 기다린다. 개발판이 없거나 커밋·라벨·wheel 이 맞지 않으면
+  이유를 실행 요약에 남기고 전체 빌드로 간다. `release/*` 와 태그 push 는 언제나 전체 빌드다.
+- **워크플로 파일이 기본 브랜치와 다른 커밋**에서는 수동 실행으로 정식판을 낼 수 없다(옛 판에서 갈라진 `release/*`, 실행 직전에 main 의 워크플로가 바뀐 경우).
+  GitHub 은 대상 커밋의 `.github/workflows/` 가 지금 기본 브랜치와 다르면 기본 토큰(`GITHUB_TOKEN`)으로 새 태그·Release 를 만들지 못하게 막고
+  (403 "Resource not accessible by integration"), 이 권한은 워크플로에서 줄 수 없다. 실행은 빌드 전에 멈추고 아래 명령을 판·커밋을 채워 알려 준다
+  (`dry_run` 은 요약에만 남김). 사람이 단 태그의 push 가 전체 빌드로 정식판을 낸다.
+
+  ```bash
+  git tag -a vX.Y.Z <40자 sha> -m vX.Y.Z
+  git push origin vX.Y.Z
+  ```
+
+  빌드 도중에 기본 브랜치의 워크플로가 바뀌면 Release 단계에서 403 으로 실패한다. 정식판은 같은 명령으로 내고, 개발판은 이어지는 main 빌드가 새로 만든다.
+- 중간에 실패하면 "실패한 job 만 다시 실행"을 쓴다. 정식 태그까지 달린 뒤의 전체 다시 실행은 이미 정식판인 커밋이라 거부된다.
+- 전체 빌드 순서: build → test·이미지 검사 병행 → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
+
+### 설정 파일(`.github/config/`)
+
+필수는 `build.toml` 의 `packages` 하나다. 모르는 파일·항목, 없는 스크립트는 시작하자마자 실패한다. 스크립트는 저장소 상대 경로의 bash 파일이다.
+
+| 파일 | 항목 | 기본 | 뜻 |
+|---|---|---|---|
+| build | `packages` | 필수 | 확장 모듈인지 확인할 import 패키지 목록 |
+| build | `script` | `scripts/build_cython_wheels.py` | wheel 빌드 스크립트(파이썬) |
+| build | `platforms` | 셋 다 | `windows`·`linux-x86_64`(둘은 필수)·`linux-arm64` |
+| build | `windows_runner` | `windows` | Windows 러너 역할: `windows` 또는 `windows-large` |
+| build | `prepare` | 없음 | 시험 job 에서 wheel 설치 전에 돌릴 준비(의존 wheel 을 `wheels/` 에 받기 등) |
+| build | `image` | 없음 | `ghcr.io/<소유자>/<이름>`. 없으면 이미지 단계 생략 |
+| test | `skip_markers`·`skip_markers_windows` | 없음 | 건너뛸 pytest 마커. 뒤의 것은 Windows 에서 더 건너뛸 것 |
+| test | `extra_files` | 없음 | 설치본 시험에 tests 와 함께 옮길 파일 |
+| test | `install_args` | 없음 | wheel 설치 때 더할 인자 |
+| test | `smoke`·`install_check` | 없음 | 설치 직후 기동 확인, 시험 마지막의 설치·갱신·제거 확인 |
+| test | `image_check` | 없음 | 이미지 확인. 인자로 이미지 태그와 판을 받음 |
+| release | `assets` | 없음 | 첨부 파일을 `$ASSET_DIR` 에 만드는 스크립트. 만든 파일 전부가 첨부 |
+| release | `notes` | 없음 | 정식판 Release 본문 끝에 붙일 한 줄 |
+| release | `public_repo` | 없음 | 공개 배포 저장소 `<소유자>/<저장소>` |
+| release | `public_files` | 없음 | 공개 Release 에 있어야 할 파일(wheel 제외, 이름 그대로) |
+| release | `public_main_files` | 없음 | 공개 저장소 main 에 둘 파일 `<첨부>[=<경로>]`. `public_check` 필수 |
+| release | `public_check` | 없음 | 공개 주소로 설치해 보는 스크립트. 저장소를 받지 않는 job 에서 내용만 돌므로 다른 파일을 부를 수 없음 |
+
+| 스크립트 | 환경 변수 |
+|---|---|
+| `prepare` | `RELEASE_TAG` `ALL_WHEELS_DIR` |
+| `smoke`·`install_check` | `VENV_PY` `VENV_BIN` `RELEASE_TAG` `ALL_WHEELS_DIR` |
+| `image_check` | `IMAGE_TAG` `IMAGE_TAGS` `IMAGE_PLATFORM` `VERSION`(인자: `$IMAGE_TAG` `$VERSION`) |
+| `assets` | `CHANNEL`(`dev`·`release`) `TAG`·`RELEASE_TAG` `WHEELS_DIR` `ASSET_DIR` `SHA` `GH_TOKEN`(이 저장소 토큰) |
+| `public_check` | `DIST_TAG_URL` `DIST_STAGING_URL`(`public_main_files` 가 있을 때) |
+
+## python-ci (자동 병합)
+
+PR 을 최신 기본 브랜치와 합친 상태로 검사하고, 통과한 PR 에 `automerge` 라벨이 있으면 squash 병합한다. CI 는 병합까지만 하고
+릴리스(CD)를 부르지 않는다. 병합이 만든 기본 브랜치 push 가 `python-release` 를 시작한다.
+
+| 시작 | 하는 일 |
+|---|---|
+| 기본 브랜치에서 실행(`ci-wake` 가 띄움) | 병합 큐: PR 하나를 골라 검사 → 라벨이 있으면 병합, 없으면 결과만 남김 → 기다리는 PR 이 있으면 다음 실행을 띄움 |
+| 작업 브랜치에서 수동 실행 | 큐 없이 그 브랜치를 최신 기본 브랜치와 합친 검사만 |
+
+검사: `uv sync --frozen` → `ruff check` → `ruff format --check` → `pytest`(`test.toml` 의 `skip_markers` 제외) → `build.toml` 의 `script` 로
+러너용 wheel 빌드. 파이썬·uv 판은 릴리스와 같다. `extra_files`·`install_args` 는 설치본 시험 전용이라 형식만 검사한다.
+
+호출 파일은 세 개다(`concurrency` 는 두지 않음).
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: 큐가 스스로 다시 깨울 때 쓰는 시도 횟수(손으로 실행할 때는 그대로 둠)
+        type: string
+        default: '0'
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: E4-Actions/workflows/.github/workflows/python-ci.yml@v1
+    permissions:
+      contents: read
+      pull-requests: write # PR 조회, 실패·충돌 댓글
+      statuses: write      # 커밋 상태 merge-queue
+      actions: write       # 다음 차례 깨우기
+    with:
+      attempt: ${{ inputs.attempt }}
+      workflows_ref: v1 # 위 `@` 값과 같게
+    secrets:
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+      # 비공개 git 의존이 있을 때만. 줄마다 <소유자/저장소>=<토큰>, 이름은 uv.lock 의 주소와 대소문자까지 같게
+      git_credentials: |
+        my-org/my-dep=${{ secrets.MY_DEP_TOKEN }}
+```
+
+```yaml
+# .github/workflows/ci-wake.yml
+name: ci-wake
+
+on:
+  pull_request_target: # PR 코드를 받지 않고 기본 브랜치의 ci.yml 을 띄우기만 함
+    types: [opened, reopened, synchronize, edited, labeled, ready_for_review]
+
+permissions: {}
+
+jobs:
+  wake:
+    uses: E4-Actions/workflows/.github/workflows/ci-wake.yml@v1
+    permissions:
+      actions: write
+```
+
+```yaml
+# .github/workflows/pr-title.yml
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    uses: E4-Actions/workflows/.github/workflows/pr-title.yml@v1
+    with:
+      runner: ${{ vars.RUNNER_LIGHT }}
+```
+
+| 입력 | 기본 | 뜻 |
+|---|---|---|
+| `attempt` | `0` | 다시 깨운 횟수. 호출 파일의 같은 이름 입력을 넘김 |
+| `label` | `automerge` | 자동 병합할 PR 의 라벨. 저장소에 미리 만들어 둔다 |
+| `wake_workflow` | `ci.yml` | 다음 차례로 띄울 호출 파일 이름. 바꾸면 `ci-wake` 의 `workflow` 도 같게 |
+| `workflows_ref` | `v1` | |
+
+| secret | 뜻 |
+|---|---|
+| `dist_app_id`·`dist_app_private_key` | 병합에 쓰는 GitHub App(Contents 쓰기, 그 저장소에 설치). 큐로 돌 때 없으면 시작하자마자 실패한다. 기본 토큰으로 병합하면 push 가 릴리스를 시작하지 않기 때문 |
+| `git_credentials` | 비공개 git 의존의 읽기 토큰(선택) |
+
+호출 저장소 변수는 `python-release` 와 같다(`RUNNER_LIGHT`·`ARC_STATUS_URL`).
+
+- **결과**: PR 커밋의 상태 `merge-queue` 와 실행 주소로 남는다. 실패는 커밋마다 댓글 한 번. 고쳐서 push 하거나 라벨을 떼었다 붙이면 다시 줄을 선다.
+- **순서**: 라벨 있는 PR 먼저, 그 안에서는 마지막 커밋이 빠른 순. 검사한 PR·기본 브랜치 커밋이 병합 직전에도 그대로일 때만 병합하고, 바뀌었으면 다시 검사한다.
+- **큐에서 빠지는 PR**: 포크, 초안, 제목이 Conventional Commits 가 아닌 것, 기본 브랜치가 대상이 아닌 것, 충돌(라벨이 있으면 댓글),
+  `.github/workflows/` 를 바꾸는 것(상태 `excluded`. 작업 브랜치에서 `ci.yml` 을 수동 실행해 확인한 뒤 손으로 병합). `.github/config/` 변경은 빠지지 않는다.
+- **토큰**: PR 코드는 `contents: read` job 하나에서만 돌고 병합용 토큰은 PR 코드를 받지 않는 job 에서만 발급한다. 비공개 의존은 PR 코드보다 먼저
+  로컬 사본으로 받아 두고, 의존성 설치부터는 토큰 없이 그 사본을 읽는다. 받은 의존의 소스는 PR 코드가 읽을 수 있다.
+- 러너에서 PR 코드가 관리자 권한을 얻을 수 있으면 러너 프로세스의 메모리까지 막지는 못한다. 일회용 러너를 쓰고 `git_credentials` 에는 그 저장소 읽기 권한만 있는 토큰을 쓴다.
+
 ## python-wheels
 
 `ref`·`version`·`channel`·`release_tag` 로만 판을 정한다(`github.ref` 로 추정하지 않음). build 에 `SETUPTOOLS_SCM_PRETEND_VERSION=<version>` 을 강제한다.
@@ -138,7 +347,10 @@ jobs:
 | `attach_files` | | | wheel 외 첨부 파일(줄바꿈 구분) |
 | `release_notes` | | 기본 문구 | Release 본문 |
 | `runner_linux`·`runner_windows` | 예 | | 러너 라벨(GitHub 러너 기본값 없음) |
-| `stage` | | `all` | `all` 전부(지금 동작) · `build` 입력 검사·빌드·아티팩트 업로드만 · `finish` 같은 실행의 아티팩트로 시험·Release·배포. 동시 실행 묶음 이름에 포함돼 서로 기다리지 않는다 |
+| `stage` | | `all` | `all` 전부(지금 동작) · `build` 입력 검사·빌드·아티팩트 업로드만 · `finish` 같은 실행의 아티팩트로 시험·Release·배포 · `test` finish 의 시험만 · `publish` finish 의 Release·배포만(시험 통과 확인은 호출 쪽 몫). 동시 실행 묶음 이름에 포함돼 서로 기다리지 않는다 |
+| `create_tag` | | `false` | `true` 면 정식판 Release 를 만들기 직전에 `ref` 커밋에 주석 태그를 단다(`github.token` 사용: 다른 토큰이면 태그 push 로 릴리스가 한 번 더 시작됨) |
+| `quick_test` | | `false` | `true` 면 시험 잡이 설치·판 번호·확장 모듈·`smoke_command` 만 확인(pytest·`post_install` 생략) |
+| `attach_all_assets` | | `false` | `true` 면 `prepare_assets` 가 `$ASSET_DIR` 바로 아래에 만든 파일을 모두 첨부 |
 | `linux_arm64` | | `false` | `true` 면 빌드 스크립트를 `--out dist/plain --arch x86_64 --arch aarch64` 로 한 번 불러 두 CPU wheel 을 만들고(`dist/plain/<arch>/*.whl`, 태그 `linux_<arch>`), `test-arm64` 잡을 더한다. 아티팩트 `wheels-Linux`(x86_64)·`wheels-Linux-arm64`, 개수·태그·심볼 검사도 CPU 별(`readelf`) |
 | `linux_arm64_container`·`linux_arm64_platform_tag` | | `quay.io/pypa/manylinux_2_28_aarch64`·`manylinux_2_28_aarch64` | aarch64 시험 컨테이너, aarch64 wheel 의 manylinux 태그 |
 | `linux_container`·`linux_python_dir`·`linux_platform_tag` | | manylinux_2_28 | Linux 빌드 컨테이너 |
@@ -399,6 +611,7 @@ RUN --mount=from=wheels,target=/wheels pip install /wheels/${TARGETARCH}/*.whl
 | `keep` | 5 | 종류별 남길 최근 개발판 수 |
 | `dry_run` | `true` | 지울 목록만 출력(실제 삭제는 `false` 명시) |
 | `image` | 빈 값 | 이미지 판도 정리할 때 `<레지스트리>/<소유자>/<이름>` |
+| `image_from_config` | `false` | `true` 이고 `image` 가 빈 값이면 호출 저장소의 `.github/config/build.toml` 에서 읽음(거기에도 없으면 Release·태그만) |
 | `owner_type` | `orgs` | 이미지 소유자 종류(`orgs`·`users`) |
 | `runner` | 필수 | 러너 라벨(GitHub 러너 기본값 없음) |
 | `workflows_ref` | `v1` | |

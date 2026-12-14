@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import workflow_graph
 
 WF = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "python-wheels.yml"
 TEXT = WF.read_text(encoding="utf-8")
@@ -239,7 +240,7 @@ def test_dist_smoke_input_check_accepts_empty_or_full_sha(tmp_path, sha, ok):
 # --- linux_arm64·stage·러너 필수 ---
 
 WF_DIR = WF.parent
-CALLABLE = ("python-wheels", "docker-image", "cut-release", "prune-dev", "pr-title", "dist-smoke")
+CALLABLE = ("python-wheels", "promote", "docker-image", "cut-release", "prune-dev", "pr-title", "dist-smoke")
 
 
 def _on_block(path: Path) -> str:
@@ -309,19 +310,162 @@ def test_windows_uses_uv_python_instead_of_setup_python():
     assert "actions/setup-python" not in code(jobs()["build"])
 
 
-def test_stage_gates_jobs():
-    j = jobs()
-    assert "if: ${{ inputs.stage != 'finish' }}" in code(j["build"])
-    for name in ("test", "test-arm64", "release"):
-        header = code(j[name]).split("steps:")[0]
-        assert "inputs.stage != 'build'" in header and "needs.check-inputs.result == 'success'" in header, name
-    for name in ("test", "test-arm64"):
-        header = code(j[name]).split("steps:")[0]
-        assert "inputs.stage == 'finish' || needs.build.result == 'success'" in header, name
-    assert "inputs.linux_arm64" in code(j["test-arm64"]).split("steps:")[0]
-    rel = code(j["release"]).split("steps:")[0]
-    assert "needs: [check-inputs, build, test, test-arm64]" in rel
-    assert "needs.test-arm64.result == 'skipped'" in rel and "needs.test.result == 'success'" in rel
+WHEEL_JOBS = ("check-inputs", "build", "test", "test-arm64", "release", "dist-publish", "dist-smoke", "dist-latest")
+
+
+def _wheels_run(stage, fail=(), arm64=True):
+    values = {
+        "inputs.stage": stage, "inputs.linux_arm64": arm64, "inputs.channel": "release",
+        "inputs.dist_repo": "o/app-dist", "inputs.dist_smoke": "curl x",
+    }
+    return workflow_graph.simulate("python-wheels", values, fail=fail)
+
+
+@pytest.mark.parametrize(
+    ("stage", "ran"),
+    [
+        ("all", WHEEL_JOBS),
+        ("build", ("check-inputs", "build")),
+        ("finish", tuple(j for j in WHEEL_JOBS if j != "build")),
+        ("test", ("check-inputs", "test", "test-arm64")),
+        ("publish", ("check-inputs", "release", "dist-publish", "dist-smoke", "dist-latest")),
+    ],
+)
+def test_stage_selects_jobs(stage, ran):
+    result = _wheels_run(stage)
+    assert tuple(j for j, r in result.items() if r == "success") == ran
+    assert set(result.values()) <= {"success", "skipped"}
+
+
+@pytest.mark.parametrize("stage", ["all", "finish"])
+@pytest.mark.parametrize("broken", ["test", "test-arm64"])
+def test_failed_test_blocks_release(stage, broken):
+    result = _wheels_run(stage, fail=(broken,))
+    assert result["release"] == result["dist-publish"] == "skipped"
+
+
+def test_finish_without_arm64_still_releases():
+    result = _wheels_run("finish", arm64=False)
+    assert result["test-arm64"] == "skipped" and result["release"] == "success"
+
+
+@pytest.mark.parametrize("stage", ["all", "build", "finish", "test", "publish"])
+def test_bad_inputs_stop_every_stage(stage):
+    result = _wheels_run(stage, fail=("check-inputs",))
+    assert set(result.values()) == {"failure", "skipped"}
+
+
+def test_new_options_are_off_by_default():
+    head = _on_block(WF)
+    for name in ("create_tag", "quick_test", "attach_all_assets"):
+        block = _input(head, name)
+        assert "type: boolean" in block and "default: false" in block, name
+
+
+FAKE_GH = """#!/bin/sh
+echo "$*" >> "$GH_LOG"
+case "$1 $2" in
+  "release view") exit 1 ;;
+  "release list") printf '%b' "${RELEASES:-}" ;;
+  "release create") if [ -n "${DENY:-}" ]; then echo "HTTP 403: Resource not accessible by integration (x)" >&2; exit 1; fi ;;
+  "api "*) case "$2" in *"?ref="*) echo head ;; *) echo main ;; esac ;;
+esac
+"""
+
+
+def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach_all="false", wheels=3, deny="", real_tag_gh="", releases=""):
+    """release 잡의 첨부 단계 셸을 가짜 gh·가짜 create_tag.sh 로 실행. 호출 기록을 돌려준다."""
+    step = next(s for s in steps(jobs()["release"]) if "name: Release 첨부" in s)
+    for folder in ("bin", "wheels", "assets", ".workflows/scripts"):
+        (tmp_path / folder).mkdir(parents=True)
+    for i in range(wheels):
+        (tmp_path / "wheels" / f"w{i}.whl").write_bytes(b"")
+    (tmp_path / "assets" / "install.sh").write_bytes(b"")
+    log = tmp_path / "log"
+    log.write_text("", encoding="utf-8")
+    (tmp_path / "bin" / "gh").write_text(FAKE_GH.replace('case "$1 $2"', real_tag_gh + 'case "$1 $2"', 1), encoding="utf-8")
+    (tmp_path / "bin" / "gh").chmod(0o755)
+    (tmp_path / ".workflows/scripts/create_tag.sh").write_text('echo "create_tag $*" >> "$GH_LOG"\n', encoding="utf-8")
+    names = ["workflows_guard.py"] + (["create_tag.sh"] if real_tag_gh else [])
+    for name in names:
+        shutil.copy(WF_DIR.parent.parent / "scripts" / name, tmp_path / ".workflows/scripts")
+    env = {
+        "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}", "GH_LOG": str(log),
+        "GITHUB_REPOSITORY": "o/app", "TAG": "v1.0.0", "SHA": SHA, "CHANNEL": channel, "ARM64": "true",
+        "WHEELS_PER_PLATFORM": "1", "NOTES": "", "ATTACH_FILES": "", "ASSET_DIR": "assets",
+        "ATTACH_ALL": attach_all, "CREATE_TAG": create_tag, "DENY": deny, "RELEASES": releases,
+    }
+    r = subprocess.run(
+        [BASH, "-c", _run_block(step)], cwd=tmp_path, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    return r, log.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_release_creates_tag_right_before_release(tmp_path):
+    r, calls = _run_release_step(tmp_path, create_tag="true")
+    assert r.returncode == 0, r.stderr
+    assert [c.split(" --", 1)[0] for c in calls[:4]] == ["release view v1.0.0", "release list", f"create_tag v1.0.0 {SHA}", "release create v1.0.0"]
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+@pytest.mark.parametrize(("channel", "create_tag"), [("release", "false"), ("dev", "true")])
+def test_release_does_not_tag_unless_asked(tmp_path, channel, create_tag):
+    r, calls = _run_release_step(tmp_path, channel=channel, create_tag=create_tag)
+    assert r.returncode == 0, r.stderr
+    assert not any(c.startswith("create_tag") for c in calls)
+    create = next(c for c in calls if c.startswith("release create"))
+    assert ("--verify-tag" in create) is (channel == "release")
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+@pytest.mark.parametrize(
+    ("releases", "latest"),
+    [("", "true"), ("v0.9.9\\n", "true"), ("v1.0.1\\nv0.9.0\\n", "false"), ("v0.10.0\\nv0.9.0\\nnightly\\n", "true"), ("v1.10.0\\n", "false")],
+)
+def test_only_highest_release_becomes_latest(tmp_path, releases, latest):
+    """옛 판 패치(release/X.Y)가 더 높은 정식판의 latest 표시를 가져가지 않는다."""
+    r, calls = _run_release_step(tmp_path, releases=releases)
+    assert r.returncode == 0, r.stderr
+    create = next(c for c in calls if c.startswith("release create"))
+    assert f"--latest={latest}" in create.split()
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_denied_dev_release_explains_and_stops(tmp_path):
+    r, calls = _run_release_step(tmp_path, channel="dev", deny="1")
+    assert r.returncode == 1
+    assert r.stderr.startswith("HTTP 403") and "::error title=workflows-differ::" in r.stderr
+    assert not any(c.startswith("release upload") for c in calls)
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_denied_tag_explains_and_stops(tmp_path):
+    """가짜 대신 실제 create_tag.sh 로: 태그 객체까지 만들고 ref 에서 막힘(실측한 순서)."""
+    denied = """case "$*" in
+  *git/matching-refs*) exit 0 ;;
+  *git/refs*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
+esac
+"""
+    r, calls = _run_release_step(tmp_path, create_tag="true", real_tag_gh=denied)
+    assert r.returncode == 1
+    assert r.stderr.startswith("gh: Resource not accessible") and f"git tag -a v1.0.0 {SHA} -m v1.0.0" in r.stderr
+    assert not any(c.startswith("release create") for c in calls)
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+def test_missing_wheel_leaves_no_tag_or_release(tmp_path):
+    r, calls = _run_release_step(tmp_path, create_tag="true", wheels=2)
+    assert r.returncode == 1 and calls == []
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+@pytest.mark.parametrize("attach_all", ["true", "false"])
+def test_attach_all_assets(tmp_path, attach_all):
+    r, calls = _run_release_step(tmp_path, attach_all=attach_all)
+    assert r.returncode == 0, r.stderr
+    assert ("assets/install.sh" in calls[-1]) is (attach_all == "true")
 
 
 def test_arm64_test_runs_commands_in_docker_not_container_job():
@@ -361,7 +505,7 @@ def test_check_inputs_resolves_arm64_container_with_separate_output_key():
 @pytest.mark.skipif(BASH is None, reason="bash 필요")
 @pytest.mark.parametrize(
     ("stage", "ok"),
-    [("all", True), ("build", True), ("finish", True), ("x", False), ("", False)],
+    [("all", True), ("build", True), ("finish", True), ("test", True), ("publish", True), ("x", False), ("", False)],
 )
 def test_check_inputs_validates_stage(tmp_path, stage, ok):
     step = next(s for s in steps(jobs()["check-inputs"]) if "name: 입력 검증" in s)
@@ -442,6 +586,17 @@ def test_arm64_hooks_get_same_environment_as_host_test_job(tmp_path):
     assert calls and all(c.endswith("downloads=never") for c in calls)  # 설치 단계는 이미지의 파이썬만
 
 
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+@pytest.mark.parametrize(("quick", "hooks"), [("true", ["smoke"]), ("false", ["smoke", "post"])])
+def test_arm64_quick_test_skips_pytest_and_post_install(tmp_path, quick, hooks):
+    env = {"QUICK_TEST": quick, "VERSION": "1.0.0", "SMOKE_COMMAND": "echo hook smoke", "POST_INSTALL": "echo hook post"}
+    r, log = _run_arm64_script(tmp_path, env)
+    assert r.returncode == 0, r.stderr
+    assert re.findall(r"^hook (\w+)$", r.stdout, flags=re.M) == hooks
+    assert (tmp_path / "installed-tests").exists() is (quick == "false")  # pytest 준비 여부
+    assert ("export" in log.read_text(encoding="utf-8")) is (quick == "false")  # 개발 의존 설치 여부
+
+
 def test_readme_documents_new_inputs():
     readme = (WF_DIR.parent.parent / "README.md").read_text(encoding="utf-8")
     for token in ("`stage`", "`linux_arm64`", "wheels-Linux-arm64", "`platforms`", "wheels_artifact_arm64", "TARGETARCH", "GitHub 러너로 대체하지 않"):
@@ -457,3 +612,14 @@ def test_dist_jobs_run_when_build_is_skipped():
         assert "!cancelled()" in cond, name
         for up in upstream:
             assert f"needs.{up}.result == 'success'" in cond, (name, up)
+
+
+def test_prune_image_from_config_is_optional_and_off():
+    text = (workflow_graph.WF_DIR / "prune-dev.yml").read_text(encoding="utf-8")
+    assert re.search(r"image_from_config:\n        description: .*\n        type: boolean\n        default: false\n", text)
+    body = workflow_graph.jobs("prune-dev")["prune"].split("    steps:\n")[1]
+    parts = re.split(r"^      - ", body, flags=re.MULTILINE)[1:]
+    added = [p for p in parts if "inputs.image_from_config" in p]
+    assert len(added) == 3 and all("if: inputs.image_from_config && inputs.image == ''" in p for p in added)
+    users = [p for p in parts if '"$IMAGE"' in p or "${IMAGE" in p]
+    assert len(users) == 2 and all("IMAGE: ${{ inputs.image || steps.config.outputs.image }}" in p for p in users)
