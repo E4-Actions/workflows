@@ -3,7 +3,8 @@
 # x86_64 러너에서 JS 액션(checkout 등)은 호스트에서 돌고 이 스크립트만 컨테이너 안에서 돈다.
 # 호스트의 test 잡과 같은 순서·같은 환경 변수(VENV_PY·VENV_BIN·ALL_WHEELS_DIR·RELEASE_TAG·RUNNER_OS·GITHUB_WORKSPACE)로
 # pre_build → 설치 → 확장 모듈 확인 → pytest → smoke → post_install 을 돈다.
-# 입력(환경 변수): PY_DIR UV_VERSION PACKAGES INSTALL_ARGS MARKERS EXTRA_FILES PRE_BUILD SMOKE_COMMAND POST_INSTALL HOST_UID HOST_GID
+# QUICK_TEST=true 면 pytest·post_install 대신 설치본의 판이 VERSION 과 같은지 확인한다(시험한 wheel 의 판 번호만 바꿨을 때).
+# 입력(환경 변수): PY_DIR UV_VERSION PACKAGES INSTALL_ARGS MARKERS EXTRA_FILES PRE_BUILD SMOKE_COMMAND POST_INSTALL QUICK_TEST VERSION HOST_UID HOST_GID
 set -euo pipefail
 
 : "${PY_DIR:?컨테이너 안 파이썬 폴더(linux_python_dir)}"
@@ -32,9 +33,25 @@ uv venv --python "$PY_DIR/bin/python" .venv-test
 export VENV_BIN=.venv-test/bin VENV_PY=.venv-test/bin/python
 # shellcheck disable=SC2086
 uv pip install --python "$VENV_PY" ${INSTALL_ARGS:-} wheels/*.whl
-uv export --frozen --only-dev --no-emit-project --no-hashes -q -o dev-requirements.txt
-uv pip install --python "$VENV_PY" -r dev-requirements.txt
+if [ "${QUICK_TEST:-false}" != true ]; then
+  uv export --frozen --only-dev --no-emit-project --no-hashes -q -o dev-requirements.txt
+  uv pip install --python "$VENV_PY" -r dev-requirements.txt
+fi
 unset UV_PYTHON_DOWNLOADS
+
+if [ "${QUICK_TEST:-false}" = true ]; then
+  "$VENV_PY" - <<'PY'
+import importlib.metadata as metadata
+import os
+import pathlib
+
+version = os.environ["VERSION"]
+names = [p.name.split("-")[0] for p in pathlib.Path("wheels").glob(f"*-{version}-*.whl")]
+got = {name: metadata.version(name) for name in names}
+assert got and set(got.values()) == {version}, (version, got)
+print("installed", got)
+PY
+fi
 
 "$VENV_PY" - <<'PY'
 import importlib
@@ -55,18 +72,20 @@ print("확장 모듈", len(mods))
 PY
 
 # 설치본 대상 시험: 소스 폴더(src)가 import 경로에 끼지 않게 tests 만 옮겨 실행
-dest=/installed-tests
-mkdir -p "$dest"
-cp -r tests pyproject.toml "$dest"/
-for f in ${EXTRA_FILES:-}; do cp --parents "$f" "$dest"/; done
-(
-  cd "$dest"
-  if [ -n "${MARKERS:-}" ]; then
-    "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider -m "$MARKERS" tests
-  else
-    "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider tests
-  fi
-)
+if [ "${QUICK_TEST:-false}" != true ]; then
+  dest=/installed-tests
+  mkdir -p "$dest"
+  cp -r tests pyproject.toml "$dest"/
+  for f in ${EXTRA_FILES:-}; do cp --parents "$f" "$dest"/; done
+  (
+    cd "$dest"
+    if [ -n "${MARKERS:-}" ]; then
+      "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider -m "$MARKERS" tests
+    else
+      "$GITHUB_WORKSPACE/$VENV_PY" -m pytest -q -p no:cacheprovider tests
+    fi
+  )
+fi
 
 if [ -n "${SMOKE_COMMAND:-}" ]; then bash -c "$SMOKE_COMMAND"; fi
-if [ -n "${POST_INSTALL:-}" ]; then bash -c "$POST_INSTALL"; fi
+if [ -n "${POST_INSTALL:-}" ] && [ "${QUICK_TEST:-false}" != true ]; then bash -c "$POST_INSTALL"; fi
