@@ -808,9 +808,14 @@ jobs:
               # 개발판: 태그가 없으므로 고정 sha 에 만들어 프리릴리스로
               "${guard[@]}" gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$notes"
             else
+              # latest 는 가장 높은 정식판만(GitHub 기본값은 옛 판 패치에도 붙음). 조회가 실패하면 태그를 달기 전에 멈춤
+              released=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+              highest=$(printf '%s\n' "$released" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+              latest=false
+              if [ "$highest" = "$TAG" ]; then latest=true; fi
               # 정식판: create_tag 면 여기서 태그를 달고(앞 단계가 실패하면 태그도 없음), 아니면 이미 있는 태그를 확인만 함
               if [ "$CREATE_TAG" = true ]; then "${guard[@]}" bash .workflows/scripts/create_tag.sh "$TAG" "$SHA"; fi
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "$notes"
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" --title "$TAG" --notes "$notes"
             fi
           fi
           while IFS= read -r f; do

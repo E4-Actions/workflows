@@ -366,13 +366,14 @@ FAKE_GH = """#!/bin/sh
 echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "release view") exit 1 ;;
+  "release list") printf '%b' "${RELEASES:-}" ;;
   "release create") if [ -n "${DENY:-}" ]; then echo "HTTP 403: Resource not accessible by integration (x)" >&2; exit 1; fi ;;
   "api "*) case "$2" in *"?ref="*) echo head ;; *) echo main ;; esac ;;
 esac
 """
 
 
-def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach_all="false", wheels=3, deny="", real_tag_gh=""):
+def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach_all="false", wheels=3, deny="", real_tag_gh="", releases=""):
     """release 잡의 첨부 단계 셸을 가짜 gh·가짜 create_tag.sh 로 실행. 호출 기록을 돌려준다."""
     step = next(s for s in steps(jobs()["release"]) if "name: Release 첨부" in s)
     for folder in ("bin", "wheels", "assets", ".workflows/scripts"):
@@ -392,7 +393,7 @@ def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach
         "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}", "GH_LOG": str(log),
         "GITHUB_REPOSITORY": "o/app", "TAG": "v1.0.0", "SHA": SHA, "CHANNEL": channel, "ARM64": "true",
         "WHEELS_PER_PLATFORM": "1", "NOTES": "", "ATTACH_FILES": "", "ASSET_DIR": "assets",
-        "ATTACH_ALL": attach_all, "CREATE_TAG": create_tag, "DENY": deny,
+        "ATTACH_ALL": attach_all, "CREATE_TAG": create_tag, "DENY": deny, "RELEASES": releases,
     }
     r = subprocess.run(
         [BASH, "-c", _run_block(step)], cwd=tmp_path, env=env, capture_output=True, text=True,
@@ -405,7 +406,7 @@ def _run_release_step(tmp_path, *, channel="release", create_tag="false", attach
 def test_release_creates_tag_right_before_release(tmp_path):
     r, calls = _run_release_step(tmp_path, create_tag="true")
     assert r.returncode == 0, r.stderr
-    assert [c.split(" --", 1)[0] for c in calls[:3]] == ["release view v1.0.0", f"create_tag v1.0.0 {SHA}", "release create v1.0.0"]
+    assert [c.split(" --", 1)[0] for c in calls[:4]] == ["release view v1.0.0", "release list", f"create_tag v1.0.0 {SHA}", "release create v1.0.0"]
 
 
 @pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
@@ -414,7 +415,21 @@ def test_release_does_not_tag_unless_asked(tmp_path, channel, create_tag):
     r, calls = _run_release_step(tmp_path, channel=channel, create_tag=create_tag)
     assert r.returncode == 0, r.stderr
     assert not any(c.startswith("create_tag") for c in calls)
-    assert ("--verify-tag" in calls[1]) is (channel == "release")
+    create = next(c for c in calls if c.startswith("release create"))
+    assert ("--verify-tag" in create) is (channel == "release")
+
+
+@pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
+@pytest.mark.parametrize(
+    ("releases", "latest"),
+    [("", "true"), ("v0.9.9\\n", "true"), ("v1.0.1\\nv0.9.0\\n", "false"), ("v0.10.0\\nv0.9.0\\nnightly\\n", "true"), ("v1.10.0\\n", "false")],
+)
+def test_only_highest_release_becomes_latest(tmp_path, releases, latest):
+    """옛 판 패치(release/X.Y)가 더 높은 정식판의 latest 표시를 가져가지 않는다."""
+    r, calls = _run_release_step(tmp_path, releases=releases)
+    assert r.returncode == 0, r.stderr
+    create = next(c for c in calls if c.startswith("release create"))
+    assert f"--latest={latest}" in create.split()
 
 
 @pytest.mark.skipif(BASH is None or os.name == "nt", reason="bash·셔뱅 필요")
