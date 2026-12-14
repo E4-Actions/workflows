@@ -22,6 +22,8 @@
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
 | `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 실패 |
 | `.github/workflows/python-release.yml` | 개발판·정식판 릴리스의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
+| `.github/workflows/python-ci.yml` | PR 검사와 자동 병합(CI). 기본 브랜치에서 돌면 병합 큐, 작업 브랜치에서 돌면 검사만 |
+| `.github/workflows/ci-wake.yml` | PR 이벤트로 병합 큐를 깨움 |
 | `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
 | `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
 | `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
@@ -31,6 +33,9 @@
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/app_config.py` | 프로그램 저장소의 `.github/config/{build,test,release}.toml` 검사 → 워크플로 입력 JSON |
+| `scripts/merge_queue.py` | 병합 큐의 고르기(`pick`)와 결과 기록·병합(`finish`) |
+| `scripts/merge_head.sh` | 기준 커밋에 검사할 커밋을 합침 |
+| `scripts/git_mirror.py` | 비공개 git 의존을 로컬 사본으로 받아 의존성 설치 단계에서 토큰을 없앰 |
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
 | `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
 | `scripts/reuse_check.py` | 같은 커밋의 개발판 실행 대기와 재사용 판정·wheel 받기 |
@@ -200,6 +205,110 @@ jobs:
 | `image_check` | `IMAGE_TAG` `IMAGE_TAGS` `IMAGE_PLATFORM` `VERSION`(인자: `$IMAGE_TAG` `$VERSION`) |
 | `assets` | `CHANNEL`(`dev`·`release`) `TAG`·`RELEASE_TAG` `WHEELS_DIR` `ASSET_DIR` `SHA` `GH_TOKEN`(이 저장소 토큰) |
 | `public_check` | `DIST_TAG_URL` `DIST_STAGING_URL`(`public_main_files` 가 있을 때) |
+
+## python-ci (자동 병합)
+
+PR 을 최신 기본 브랜치와 합친 상태로 검사하고, 통과한 PR 에 `automerge` 라벨이 있으면 squash 병합한다. CI 는 병합까지만 하고
+릴리스(CD)를 부르지 않는다. 병합이 만든 기본 브랜치 push 가 `python-release` 를 시작한다.
+
+| 시작 | 하는 일 |
+|---|---|
+| 기본 브랜치에서 실행(`ci-wake` 가 띄움) | 병합 큐: PR 하나를 골라 검사 → 라벨이 있으면 병합, 없으면 결과만 남김 → 기다리는 PR 이 있으면 다음 실행을 띄움 |
+| 작업 브랜치에서 수동 실행 | 큐 없이 그 브랜치를 최신 기본 브랜치와 합친 검사만 |
+
+검사: `uv sync --frozen` → `ruff check` → `ruff format --check` → `pytest`(`test.toml` 의 `skip_markers` 제외) → `build.toml` 의 `script` 로
+러너용 wheel 빌드. 파이썬·uv 판은 릴리스와 같다. `extra_files`·`install_args` 는 설치본 시험 전용이라 형식만 검사한다.
+
+호출 파일은 세 개다(`concurrency` 는 두지 않음).
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: 큐가 스스로 다시 깨울 때 쓰는 시도 횟수(손으로 실행할 때는 그대로 둠)
+        type: string
+        default: '0'
+
+permissions: {}
+
+jobs:
+  ci:
+    uses: E4-Actions/workflows/.github/workflows/python-ci.yml@v1
+    permissions:
+      contents: read
+      pull-requests: write # PR 조회, 실패·충돌 댓글
+      statuses: write      # 커밋 상태 merge-queue
+      actions: write       # 다음 차례 깨우기
+    with:
+      attempt: ${{ inputs.attempt }}
+      workflows_ref: v1 # 위 `@` 값과 같게
+    secrets:
+      dist_app_id: ${{ secrets.DIST_APP_ID }}
+      dist_app_private_key: ${{ secrets.DIST_APP_PRIVATE_KEY }}
+      # 비공개 git 의존이 있을 때만. 줄마다 <소유자/저장소>=<토큰>, 이름은 uv.lock 의 주소와 대소문자까지 같게
+      git_credentials: |
+        my-org/my-dep=${{ secrets.MY_DEP_TOKEN }}
+```
+
+```yaml
+# .github/workflows/ci-wake.yml
+name: ci-wake
+
+on:
+  pull_request_target: # PR 코드를 받지 않고 기본 브랜치의 ci.yml 을 띄우기만 함
+    types: [opened, reopened, synchronize, edited, labeled, ready_for_review]
+
+permissions: {}
+
+jobs:
+  wake:
+    uses: E4-Actions/workflows/.github/workflows/ci-wake.yml@v1
+    permissions:
+      actions: write
+```
+
+```yaml
+# .github/workflows/pr-title.yml
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    uses: E4-Actions/workflows/.github/workflows/pr-title.yml@v1
+    with:
+      runner: ${{ vars.RUNNER_LIGHT }}
+```
+
+| 입력 | 기본 | 뜻 |
+|---|---|---|
+| `attempt` | `0` | 다시 깨운 횟수. 호출 파일의 같은 이름 입력을 넘김 |
+| `label` | `automerge` | 자동 병합할 PR 의 라벨. 저장소에 미리 만들어 둔다 |
+| `wake_workflow` | `ci.yml` | 다음 차례로 띄울 호출 파일 이름. 바꾸면 `ci-wake` 의 `workflow` 도 같게 |
+| `workflows_ref` | `v1` | |
+
+| secret | 뜻 |
+|---|---|
+| `dist_app_id`·`dist_app_private_key` | 병합에 쓰는 GitHub App(Contents 쓰기, 그 저장소에 설치). 큐로 돌 때 없으면 시작하자마자 실패한다. 기본 토큰으로 병합하면 push 가 릴리스를 시작하지 않기 때문 |
+| `git_credentials` | 비공개 git 의존의 읽기 토큰(선택) |
+
+호출 저장소 변수는 `python-release` 와 같다(`RUNNER_LIGHT`·`ARC_STATUS_URL`).
+
+- **결과**: PR 커밋의 상태 `merge-queue` 와 실행 주소로 남는다. 실패는 커밋마다 댓글 한 번. 고쳐서 push 하거나 라벨을 떼었다 붙이면 다시 줄을 선다.
+- **순서**: 라벨 있는 PR 먼저, 그 안에서는 마지막 커밋이 빠른 순. 검사한 PR·기본 브랜치 커밋이 병합 직전에도 그대로일 때만 병합하고, 바뀌었으면 다시 검사한다.
+- **큐에서 빠지는 PR**: 포크, 초안, 제목이 Conventional Commits 가 아닌 것, 기본 브랜치가 대상이 아닌 것, 충돌(라벨이 있으면 댓글),
+  `.github/workflows/` 를 바꾸는 것(상태 `excluded`. 작업 브랜치에서 `ci.yml` 을 수동 실행해 확인한 뒤 손으로 병합). `.github/config/` 변경은 빠지지 않는다.
+- **토큰**: PR 코드는 `contents: read` job 하나에서만 돌고 병합용 토큰은 PR 코드를 받지 않는 job 에서만 발급한다. 비공개 의존은 PR 코드보다 먼저
+  로컬 사본으로 받아 두고, 의존성 설치부터는 토큰 없이 그 사본을 읽는다. 받은 의존의 소스는 PR 코드가 읽을 수 있다.
+- 러너에서 PR 코드가 관리자 권한을 얻을 수 있으면 러너 프로세스의 메모리까지 막지는 못한다. 일회용 러너를 쓰고 `git_credentials` 에는 그 저장소 읽기 권한만 있는 토큰을 쓴다.
 
 ## python-wheels
 

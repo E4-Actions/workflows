@@ -87,21 +87,7 @@ def test_promote_selects_jobs():
 
 def test_called_permissions_fit_documented_caller():
     """안쪽 job 이 선언한 권한이 부르는 job 의 권한을 넘으면 시작 전에 startup_failure."""
-    level = {"none": 0, "read": 1, "write": 2}
-
-    def granted(body):
-        block = re.search(r"^    permissions:\n((?:      .*\n)+)", body, flags=re.MULTILINE)
-        return dict(re.findall(r"(\w+): (\w+)", block.group(1))) if block else {"contents": "read"}
-
-    def walk(name, limit):
-        for job, body in graph.jobs(name).items():
-            have = granted(body)
-            assert all(level[v] <= level[limit.get(k, "none")] for k, v in have.items()), f"{name}/{job}"
-            target = re.search(r"^    uses: \./\.github/workflows/(.*)\.yml$", body, flags=re.MULTILINE)
-            if target:
-                walk(target.group(1), have)
-
-    walk("python-release", {"contents": "write", "packages": "write", "actions": "read"})
+    assert graph.permission_excess("python-release", {"contents": "write", "packages": "write", "actions": "read"}) == []
 
 
 def test_nested_workflows_use_same_commit_and_forward_helper_ref():
