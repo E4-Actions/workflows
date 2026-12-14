@@ -16,6 +16,10 @@ flowchart TB
     promote["<b>promote</b><br/>[Container: Workflow]<br/>판 번호 교체"]
     parts["<b>기존 부품</b><br/>[Container: Workflow]<br/>wheel·이미지"]
   end
+  subgraph sandbox["시험 저장소 [Software System]"]
+    ship["<b>ship-v1</b><br/>[Container: Workflow]<br/>시험 뒤 v1 이동"]
+    trial["<b>시험 프로그램</b><br/>[Container: YAML]<br/>후보 next 호출"]
+  end
   store[("<b>Release·GHCR</b><br/>[External System]")]
   dev -->|PR·릴리스| caller
   caller -->|PR| ci
@@ -26,4 +30,7 @@ flowchart TB
   flow -->|정식판| promote
   parts -->|올리기| store
   promote -->|개발판 받기| store
+  ship -->|시험 시작| trial
+  trial -->|후보 실행| flow
+  ship -->|v1 이동| shared
 ```

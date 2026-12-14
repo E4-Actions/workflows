@@ -529,7 +529,7 @@ main 은 smoke 를 통과한 커밋으로만 옮긴다.
 
 ### 배포 순서
 
-이 기능을 호출 쪽이 쓰려면 이 저장소에서 병합 → `vX.Y.Z` 주석 태그 → 이동 태그 `v1` 이동 순으로 낸 뒤, 호출 쪽이 `@v1` 로 `dist_repo` 등을 준다.
+이 기능을 호출 쪽이 쓰려면 이 저장소에서 병합한 뒤 `v1` 이 옮겨지기를 기다려([판 올리기](#판-올리기)), 호출 쪽이 `@v1` 로 `dist_repo` 등을 준다.
 
 ### 복구
 
@@ -659,4 +659,8 @@ uv run --with pytest pytest tests -q
 uv run --no-project --with actionlint-py --with shellcheck-py actionlint
 ```
 
-판은 `vX.Y.Z` 주석 태그를 달고 이동 태그 `v1` 을 옮긴다.
+### 판 올리기
+
+main 에 병합하면 비공개 시험 저장소의 `ship-v1` 이 후보 커밋으로 개발판·정식판을 실제로 내 보고, 통과하면 `vX.Y.Z` 주석 태그를 달고
+이동 태그 `v1` 을 옮긴다. 실패하거나 주 판이 오르는 변경이면 `v1` 은 그대로다. 후보 태그 `next` 는 시험용이라 호출 쪽에서 쓰지 않는다.
+순서 그림은 [docs/diagrams/sequence/ship-v1.md](docs/diagrams/sequence/ship-v1.md) 에 있다.

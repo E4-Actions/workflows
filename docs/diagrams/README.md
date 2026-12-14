@@ -16,3 +16,4 @@
 - [sequence/ci.md](sequence/ci.md): CI - PR 검사와 병합
 - [sequence/dev-build.md](sequence/dev-build.md): CD - main 개발판 빌드
 - [sequence/release.md](sequence/release.md): CD - 정식판 릴리스
+- [sequence/ship-v1.md](sequence/ship-v1.md): 공용 저장소 v1 자동 이동
