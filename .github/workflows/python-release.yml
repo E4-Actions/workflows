@@ -61,8 +61,8 @@ jobs:
       dev_label: ${{ steps.plan.outputs.dev_label }}
       dev_version: ${{ steps.plan.outputs.dev_version }}
       config: ${{ steps.config.outputs.config }}
-      runner_linux: ${{ fromJSON(steps.pick.outputs.map).linux }}
-      runner_windows: ${{ fromJSON(steps.pick.outputs.map)[fromJSON(steps.config.outputs.config).windows_runner] }}
+      runner_linux: ${{ fromJSON(steps.pick.outputs.map || '{}').linux }}
+      runner_windows: ${{ fromJSON(steps.pick.outputs.map || '{}')[fromJSON(steps.config.outputs.config || '{}').windows_runner] }}
     steps:
       # 판 계산은 전체 기록과 태그가 필요
       - uses: actions/checkout@v4

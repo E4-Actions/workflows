@@ -103,7 +103,7 @@ jobs:
       base_sha: ${{ steps.merge.outputs.base_sha }}
       head_sha: ${{ steps.merge.outputs.head_sha }}
       config: ${{ steps.config.outputs.config }}
-      runner_linux: ${{ fromJSON(steps.runner.outputs.map).linux }}
+      runner_linux: ${{ fromJSON(steps.runner.outputs.map || '{}').linux }}
     steps:
       # PR 이 보조 스크립트를 바꾸거나 옆에 파일을 끼우지 못하게 프로그램 저장소와 폴더를 나눈다
       - uses: actions/checkout@v4
