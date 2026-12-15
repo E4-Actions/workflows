@@ -217,3 +217,16 @@ def test_unknown_ref_fails(repo, capsys):
     code, data = run(repo, capsys, ref="no-such-ref")
     assert code == 1
     assert data == {}
+
+
+def test_move_and_candidate_tags_are_not_base(repo, capsys):
+    """이동 태그 v1·후보 태그 next 가 최신 커밋에 있어도 기준 태그는 정식 vX.Y.Z 다."""
+    commit(repo, "chore: 초기화")
+    git(repo, "tag", "-a", "v1.8.1", "-m", "v1.8.1")
+    commit(repo, "fix: 수정")
+    git(repo, "tag", "v1")
+    git(repo, "tag", "next")
+    _, data = run(repo, capsys)
+    assert data["next"] == "1.8.2"
+    assert data["count"] == 1
+    assert data["is_release"] is False
