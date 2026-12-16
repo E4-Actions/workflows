@@ -22,6 +22,14 @@ import sys
 from pathlib import Path
 
 ROLES: tuple[str, ...] = ("linux", "linux-large", "windows", "windows-large")
+OPTIONAL_ROLES: tuple[str, ...] = (
+    "linux-low",
+    "linux-medium",
+    "linux-xlarge",
+    "windows-low",
+    "windows-medium",
+    "windows-xlarge",
+)
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_BODY_BYTES = 4096
 
@@ -50,6 +58,14 @@ def resolve(body: bytes | None) -> dict:
     bad: list[str] = []
     for role in ROLES:
         value = data.get(role)
+        if isinstance(value, str) and LABEL_RE.fullmatch(value):
+            result[role] = value
+        else:
+            bad.append(role)
+    for role in OPTIONAL_ROLES:
+        if role not in data:
+            continue
+        value = data[role]
         if isinstance(value, str) and LABEL_RE.fullmatch(value):
             result[role] = value
         else:
