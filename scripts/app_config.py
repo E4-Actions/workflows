@@ -36,7 +36,7 @@ ARTIFACTS = {
     "linux-x86_64": ("wheels-Linux", "manylinux*_x86_64"),
     "linux-arm64": ("wheels-Linux-arm64", "manylinux*_aarch64"),
 }
-WINDOWS_RUNNERS = ("windows", "windows-large")
+WINDOWS_RUNNERS = ("windows", "windows-large", "windows-low", "windows-medium", "windows-xlarge")
 
 # 항목 → (종류, 기본값). 기본값이 REQUIRED 면 필수
 REQUIRED = object()

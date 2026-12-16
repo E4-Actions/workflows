@@ -66,6 +66,15 @@ def test_resolve_ok_drops_unknown_roles():
     assert outcome["map"] == CLUSTER
 
 
+def test_resolve_ok_includes_optional_tier_roles():
+    extra = {**CLUSTER, "linux-xlarge": "arc-linux-xlarge", "windows-medium": "vm-windows-medium"}
+    outcome = pick_runner.resolve(json.dumps(extra).encode())
+    assert outcome["ok"] is True
+    assert outcome["map"] == extra
+    bad = {**CLUSTER, "windows-medium": "bad space"}
+    assert pick_runner.resolve(json.dumps(bad).encode())["ok"] is False
+
+
 @pytest.mark.parametrize(
     "body",
     [
