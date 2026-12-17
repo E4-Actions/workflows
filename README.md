@@ -215,6 +215,7 @@ jobs:
 | test | `image_check` | 없음 | 이미지 확인. 인자로 이미지 태그와 판을 받음 |
 | release | `assets` | 없음 | 첨부 파일을 `$ASSET_DIR` 에 만드는 스크립트. 만든 파일 전부가 첨부 |
 | release | `notes` | 없음 | 정식판 Release 본문 끝에 붙일 한 줄 |
+| release | `offline_bundle` | `false` | `true` 면 플랫폼별 오프라인 설치 `.zip`(wheel + 의존 wheel + 설치 스크립트 + `SHA256SUMS`)을 Release 에 첨부 |
 | release | `public_repo` | 없음 | 공개 배포 저장소 `<소유자>/<저장소>` |
 | release | `public_files` | 없음 | 공개 Release 에 있어야 할 파일(wheel 제외, 이름 그대로) |
 | release | `public_main_files` | 없음 | 공개 저장소 main 에 둘 파일 `<첨부>[=<경로>]`. `public_check` 필수 |

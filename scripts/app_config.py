@@ -61,6 +61,7 @@ SCHEMA: dict[str, dict[str, tuple[str, object]]] = {
     "release": {
         "assets": ("file", ""),
         "notes": ("line", ""),
+        "offline_bundle": ("bool", False),
         "public_repo": ("repo", ""),
         "public_files": ("names", []),
         "public_main_files": ("branch_files", []),
@@ -104,6 +105,8 @@ def path_problem(repo: Path, value: str, *, file_only: bool) -> str:
 
 def value_problem(repo: Path, kind: str, value: object) -> str:
     """항목 값의 문제(없으면 빈 값)."""
+    if kind == "bool":
+        return "" if isinstance(value, bool) else "참/거짓(true/false)이어야 함"
     if kind in ITEM_RULES or kind in ("paths", "platforms"):
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             return "문자열 목록이어야 함"
@@ -273,6 +276,7 @@ def build_config(repo: Path) -> dict[str, object]:
         "assets": hook(values["assets"]),
         "notes_dev": f"개발판. {body}. 쓰는 쪽은 정식 vX.Y.Z Release 를 쓸 것",
         "notes_release": release_notes,
+        "offline_bundle": bool(values["offline_bundle"]),
         "public_repo": values["public_repo"],
         "public_expect": "\n".join([f"{dist}-*-{tag}.whl" for tag in tags.values()] + list(values["public_files"]))
         if values["public_repo"]

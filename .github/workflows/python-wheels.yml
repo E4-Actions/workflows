@@ -119,6 +119,22 @@ on:
         description: "true 면 Linux wheel 을 aarch64 로도 만들고(빌드 스크립트에 --arch x86_64 --arch aarch64) linux/arm64 컨테이너에서 시험. 아티팩트 wheels-Linux-arm64"
         type: boolean
         default: false
+      offline_bundle:
+        description: "true 면 플랫폼별 오프라인 설치 .zip 을 만들어 Release 에 첨부"
+        type: boolean
+        default: false
+      offline_dist_name:
+        description: "오프라인 .zip 파일명에 쓸 배포 이름(비면 wheel 파일명에서 추출)"
+        type: string
+        default: ''
+      offline_python_version:
+        description: "오프라인 .zip 의존 wheel 다운로드용 Python 버전"
+        type: string
+        default: '3.15'
+      offline_uv_version:
+        description: "오프라인 .zip 생성 시 쓸 uv 버전"
+        type: string
+        default: '0.13.13'
       linux_arm64_container:
         description: aarch64 시험 컨테이너 이미지(linux_python_dir 가 있는 manylinux aarch64 이미지)
         type: string
@@ -782,6 +798,49 @@ jobs:
           mkdir -p "$ASSET_DIR"
           bash -c "$HOOK"
 
+      - name: uv 준비(오프라인 번들용)
+        if: inputs.offline_bundle
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: ${{ inputs.offline_uv_version }}
+          enable-cache: false
+
+      - name: 오프라인 번들(.zip) 생성
+        if: inputs.offline_bundle
+        env:
+          DIST_NAME: ${{ inputs.offline_dist_name }}
+          PY_VER: ${{ inputs.offline_python_version }}
+        run: |
+          set -eu
+          mkdir -p "$ASSET_DIR" deps
+          plats="windows,linux-x86_64"
+          if [ "$ARM64" = true ]; then plats="$plats,linux-arm64"; fi
+          if [ -f scripts/fetch_dist_wheels.py ]; then
+            IFS=',' read -ra plat_arr <<< "$plats"
+            for p in "${plat_arr[@]}"; do
+              python3 scripts/fetch_dist_wheels.py --platform "$p" --out deps
+            done
+          fi
+          dname="$DIST_NAME"
+          if [ -z "$dname" ]; then
+            first_whl=""
+            for f in "$WHEELS_DIR"/*.whl; do
+              first_whl="$f"
+              break
+            done
+            dname=$(basename "$first_whl" | cut -d- -f1)
+          fi
+          python3 .workflows/scripts/build_offline_zip.py \
+            --repo . \
+            --dist-name "$dname" \
+            --tag "$TAG" \
+            --python-version "$PY_VER" \
+            --wheels-dir "$WHEELS_DIR" \
+            --assets-dir "$ASSET_DIR" \
+            --deps-dir deps \
+            --platforms "$plats" \
+            --out-dir "$ASSET_DIR"
+
       # 러너 gh(없으면 위 단계에서 설치한 gh) 사용. --clobber: 재실행해도 같은 이름 파일을 덮어씀
       - name: Release 첨부
         shell: bash
@@ -789,6 +848,7 @@ jobs:
           ATTACH_FILES: ${{ inputs.attach_files }}
           ATTACH_ALL: ${{ inputs.attach_all_assets }}
           CREATE_TAG: ${{ inputs.create_tag }}
+          OFFLINE_BUNDLE: ${{ inputs.offline_bundle }}
         run: |
           set -eu
           shopt -s nullglob
@@ -825,6 +885,13 @@ jobs:
             for f in "$ASSET_DIR"/*; do
               if [ -f "$f" ]; then files+=("$f"); fi
             done
+          fi
+          if [ "${OFFLINE_BUNDLE:-false}" = true ] && [ ! -f "$ASSET_DIR/SHA256SUMS" ]; then
+            sum_dir=$(mktemp -d)
+            for f in "${files[@]}"; do ln -sf "$(readlink -f "$f")" "$sum_dir/$(basename "$f")"; done
+            (cd "$sum_dir" && sha256sum ./* | sed 's|  \./|  |' > "$ASSET_DIR/SHA256SUMS")
+            rm -rf "$sum_dir"
+            files+=("$ASSET_DIR/SHA256SUMS")
           fi
           gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 

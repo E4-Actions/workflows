@@ -246,6 +246,10 @@ jobs:
       build_script: ${{ fromJSON(needs.plan.outputs.config).build_script }}
       packages: ${{ fromJSON(needs.plan.outputs.config).packages }}
       linux_arm64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+      offline_bundle: ${{ fromJSON(needs.plan.outputs.config).offline_bundle }}
+      offline_dist_name: ${{ fromJSON(needs.plan.outputs.config).dist_name }}
+      offline_python_version: ${{ fromJSON(needs.plan.outputs.config).python_version }}
+      offline_uv_version: ${{ fromJSON(needs.plan.outputs.config).uv_version }}
       prepare_assets: ${{ fromJSON(needs.plan.outputs.config).assets }}
       release_notes: ${{ needs.plan.outputs.channel == 'dev' && fromJSON(needs.plan.outputs.config).notes_dev || fromJSON(needs.plan.outputs.config).notes_release }}
       dist_repo: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
