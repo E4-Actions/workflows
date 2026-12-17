@@ -29,7 +29,7 @@ jobs:
           export LC_ALL=C.UTF-8 # 러너 로캘이 UTF-8 이 아니면 길이를 글자가 아니라 바이트로 센다(한글 1자 = 3)
           [ -n "$TITLE" ] || { echo "제목이 비어 있음(pull_request 이벤트가 아니면 title 입력을 지정)" >&2; exit 1; }
           pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'
-          if ! printf '%s' "$TITLE" | grep -Eq "$pattern"; then
+          if ! grep -Eq "$pattern" <<< "$TITLE"; then
             echo "PR 제목이 Conventional Commits 형식이 아님: $TITLE" >&2
             echo "형식: <type>(<scope>)!: <제목>, type: feat fix docs style refactor perf test build ci chore revert" >&2
             exit 1
