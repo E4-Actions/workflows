@@ -889,7 +889,8 @@ jobs:
           if [ "${OFFLINE_BUNDLE:-false}" = true ] && [ ! -f "$ASSET_DIR/SHA256SUMS" ]; then
             sum_dir=$(mktemp -d)
             for f in "${files[@]}"; do ln -sf "$(readlink -f "$f")" "$sum_dir/$(basename "$f")"; done
-            (cd "$sum_dir" && sha256sum ./* | sed 's|  \./|  |' > "$ASSET_DIR/SHA256SUMS")
+            out_sums="$(readlink -f "$ASSET_DIR")/SHA256SUMS"
+            (cd "$sum_dir" && sha256sum ./* | sed 's|  \./|  |' > "$out_sums")
             rm -rf "$sum_dir"
             files+=("$ASSET_DIR/SHA256SUMS")
           fi
