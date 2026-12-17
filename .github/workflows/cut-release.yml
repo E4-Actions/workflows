@@ -70,7 +70,7 @@ jobs:
         run: |
           set -eu
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
-          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "HEAD sha 읽기 실패: $sha" >&2; exit 1; }
+          grep -Eq '^[0-9a-f]{40}$' <<< "$sha" || { echo "HEAD sha 읽기 실패: $sha" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4

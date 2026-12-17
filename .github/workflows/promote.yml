@@ -248,7 +248,7 @@ jobs:
         if: fromJSON(inputs.config).linux_arm64
         run: |
           set -eu
-          if ! docker buildx inspect --bootstrap | grep -E '^Platforms:' | grep -q 'linux/arm64'; then
+          if ! grep -q 'linux/arm64' < <(docker buildx inspect --bootstrap | grep -E '^Platforms:'); then
             echo "::error title=binfmt::buildx 가 linux/arm64 를 지원하지 않음: 이 러너 호스트에 qemu-user-static 이 없거나 binfmt_misc 에 qemu-aarch64 가 등록되지 않았다"
             exit 1
           fi

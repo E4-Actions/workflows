@@ -54,6 +54,7 @@ def test_only_packages_is_required(repo, capsys):
         "image_check": "", "assets": "",
         "notes_dev": "개발판. Cython 확장 모듈 wheel(Python 3.15, Windows·Linux x86_64·aarch64). 쓰는 쪽은 정식 vX.Y.Z Release 를 쓸 것",
         "notes_release": "Cython 확장 모듈 wheel(Python 3.15, Windows·Linux x86_64·aarch64)",
+        "offline_bundle": False,
         "public_repo": "", "public_expect": "", "public_main_files": "", "public_check": "",
     }
 
@@ -65,7 +66,7 @@ def test_full_settings_become_workflow_inputs(repo, capsys):
         'windows_runner = "windows-large"\nprepare = "scripts/ci_hook.sh"\nimage = "ghcr.io/o/my-app"\n',
         test='skip_markers = ["model", "rtsp"]\nskip_markers_windows = ["mqtt"]\nextra_files = ["deploy/config.example.yaml"]\n'
         'install_args = "--torch-backend cpu"\nsmoke = "scripts/ci_hook.sh"\nimage_check = "scripts/ci_hook.sh"\n',
-        release='assets = "scripts/ci_hook.sh"\npublic_repo = "O/my-app-dist"\npublic_files = ["install.sh"]\n'
+        release='assets = "scripts/ci_hook.sh"\noffline_bundle = true\npublic_repo = "O/my-app-dist"\npublic_files = ["install.sh"]\n'
         'public_main_files = ["install.sh", "dist-README.md=README.md"]\npublic_check = "scripts/ci_hook.sh"\n',
     )
     assert rc == 0, err
@@ -74,6 +75,7 @@ def test_full_settings_become_workflow_inputs(repo, capsys):
         "windows_runner": "windows-large", "prepare": "bash scripts/ci_hook.sh", "image_platforms": "linux/amd64",
         "image_wheels_arm64": "", "markers": "not model and not rtsp", "markers_windows": "not model and not rtsp and not mqtt",
         "extra_files": "deploy/config.example.yaml", "smoke": "bash scripts/ci_hook.sh",
+        "offline_bundle": True,
         "public_expect": "my_app_core-*-win_amd64.whl\nmy_app_core-*-manylinux*_x86_64.whl\ninstall.sh",
         "public_main_files": "install.sh dist-README.md=README.md",
         # 호출 저장소를 받지 않는 job 에서 도므로 경로가 아니라 내용
@@ -107,6 +109,7 @@ def test_full_settings_become_workflow_inputs(repo, capsys):
         (MINIMAL | {"release": "public_files = ['a.sh']\n"}, ["`public_repo`", "`assets`"]),
         (MINIMAL | {"release": "assets = 'scripts/ci_hook.sh'\npublic_repo = 'o/d'\npublic_main_files = ['a.sh']\n"}, ["`public_check`"]),
         (MINIMAL | {"release": "assets = 'scripts/ci_hook.sh'\npublic_repo = 'o/d'\npublic_files = ['*']\n"}, ["`public_files`"]),
+        (MINIMAL | {"release": "offline_bundle = 'yes'\n"}, ["`offline_bundle`"]),
     ],
 )
 def test_bad_settings_are_reported(repo, capsys, files, expected):

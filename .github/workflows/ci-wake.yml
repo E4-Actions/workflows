@@ -35,7 +35,7 @@ jobs:
           ATTEMPT: ${{ inputs.attempt }}
         run: |
           set -eu
-          printf '%s' "$WORKFLOW" | grep -Eq '^[A-Za-z0-9._-]+\.ya?ml$' || { echo "workflow 는 파일 이름이어야 함: $WORKFLOW" >&2; exit 1; }
+          grep -Eq '^[A-Za-z0-9._-]+\.ya?ml$' <<< "$WORKFLOW" || { echo "workflow 는 파일 이름이어야 함: $WORKFLOW" >&2; exit 1; }
           body=$(jq -cn --arg ref "$REF" --arg attempt "$ATTEMPT" \
             '{ref: $ref} + (if $attempt == "" then {} else {inputs: {attempt: $attempt}} end)')
           curl -fsS --retry 3 --max-time 30 -X POST \

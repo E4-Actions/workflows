@@ -70,7 +70,7 @@ jobs:
         run: |
           set -eu
           case "$OWNER_TYPE" in orgs|users) ;; *) echo "owner_type 은 orgs 또는 users: $OWNER_TYPE" >&2; exit 1 ;; esac
-          printf '%s' "$KEEP" | grep -Eq '^[1-9][0-9]*$' || { echo "keep 은 1 이상 정수: $KEEP" >&2; exit 1; }
+          grep -Eq '^[1-9][0-9]*$' <<< "$KEEP" || { echo "keep 은 1 이상 정수: $KEEP" >&2; exit 1; }
 
       - name: 호출 저장소 받기(설정 읽기용)
         if: inputs.image_from_config && inputs.image == ''
