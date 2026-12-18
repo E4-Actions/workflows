@@ -12,25 +12,26 @@ flowchart TB
   end
   subgraph shared["공용 저장소 v1 [Software System]"]
     ci["<b>python-ci</b><br/>[Container: Workflow]<br/>검사·자동 병합"]
-    flow["<b>python-release</b><br/>[Container: Workflow]<br/>개발판·정식판 순서"]
-    promote["<b>promote</b><br/>[Container: Workflow]<br/>판 번호 교체"]
-    parts["<b>기존 부품</b><br/>[Container: Workflow]<br/>wheel·이미지"]
+    flow["<b>python-release</b><br/>[Container: Workflow]<br/>평탄화 릴리스"]
+    prune["<b>prune-dev</b><br/>[Container: Workflow]<br/>수동·주기 정리"]
   end
   subgraph sandbox["시험 저장소 [Software System]"]
-    ship["<b>ship-v1</b><br/>[Container: Workflow]<br/>시험 뒤 v1 이동"]
+    ship["<b>ship-v1</b><br/>[Container: Workflow]<br/>후보 검증·시작"]
+    chain["<b>ship-v1-chain</b><br/>[Container: Workflow]<br/>완료 체이닝"]
     trial["<b>시험 프로그램</b><br/>[Container: YAML]<br/>후보 next 호출"]
   end
   store[("<b>Release·GHCR</b><br/>[External System]")]
   dev -->|PR·릴리스| caller
   caller -->|PR| ci
-  caller -->|main push·릴리스| flow
+  caller -->|main·릴리스| flow
+  caller -->|주기 정리| prune
   flow -->|값 읽기| conf
   ci -->|값 읽기| conf
-  flow -->|main 빌드| parts
-  flow -->|정식판| promote
-  parts -->|올리기| store
-  promote -->|개발판 받기| store
-  ship -->|시험 시작| trial
+  flow -->|게시·승격| store
+  prune -->|정리| store
+  ship -->|시험 push| trial
   trial -->|후보 실행| flow
-  ship -->|v1 이동| shared
+  trial -->|workflow_run| chain
+  chain -->|정식판 호출| trial
+  chain -->|v1 이동| shared
 ```

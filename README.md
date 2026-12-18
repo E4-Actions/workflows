@@ -23,30 +23,25 @@
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
 | `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 실패 |
-| `.github/workflows/python-release.yml` | 개발판·정식판 릴리스의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
+| `.github/workflows/python-release.yml` | 개발판·정식판 릴리스·wheel/이미지 빌드·검증·배포·정리의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
 | `.github/workflows/python-ci.yml` | PR 검사와 자동 병합(CI). 기본 브랜치에서 돌면 병합 큐, 작업 브랜치에서 돌면 검사만 |
 | `.github/workflows/ci-wake.yml` | PR 이벤트로 병합 큐를 깨움 |
-| `.github/workflows/python-wheels.yml` | Cython wheel(Windows·manylinux) 빌드·설치본 시험·Release 첨부, 선택으로 공개 배포 저장소 복사 |
-| `.github/workflows/dist-smoke.yml` | 공개 배포 Release 를 로그인 없이 받아 보는 시험(Linux·Windows). 단독 `workflow_dispatch` 시험용(python-wheels 는 같은 단계를 인라인) |
-| `.github/workflows/docker-image.yml` | 이미지 빌드·검증·push |
 | `.github/workflows/prune-dev.yml` | 개발판 Release·태그·이미지 판을 최근 `keep` 개만 남기고 정리 |
-| `.github/workflows/cut-release.yml` | 수동 실행 입구: 정식 태그 생성 |
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
-| `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`cut-release`·`prune-dev`·`python-wheels` 의 check-inputs·release·dist-publish·dist-latest) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
+| `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`prune-dev`·`python-release` 의 plan·promote-check·publish·dist-*) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/app_config.py` | 프로그램 저장소의 `.github/config/{build,test,release}.toml` 검사 → 워크플로 입력 JSON |
 | `scripts/merge_queue.py` | 병합 큐의 고르기(`pick`)와 결과 기록·병합(`finish`) |
 | `scripts/merge_head.sh` | 기준 커밋에 검사할 커밋을 합침 |
 | `scripts/git_mirror.py` | 비공개 git 의존을 로컬 사본으로 받아 의존성 설치 단계에서 토큰을 없앰 |
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
 | `scripts/workflows_guard.py` | 워크플로 파일이 기본 브랜치와 다른 커밋의 태그·Release 생성 제한(403) 확인과 할 일 안내 |
-| `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
 | `scripts/reuse_check.py` | 같은 커밋의 개발판 Release·이미지 확인 및 wheel 받기(없으면 즉시 실패) |
 | `scripts/promote_wheel.py` | wheel·설치된 패키지의 판 번호만 교체하고 나머지가 그대로인지 대조 |
 | `scripts/promote_image.py` | 개발판 이미지에 판 교체 계층 하나를 더해 digest 로 올리고 확인, 마지막에 태그 |
 | `scripts/create_tag.sh` | Release 직전의 정식 주석 태그 생성(같은 커밋이면 통과, 다른 커밋이면 실패) |
 | `scripts/retag_wheels.py` | 교차 컴파일한 aarch64 wheel 에 manylinux 태그를 붙임. x86_64 auditwheel 이 aarch64 대상을 거부해 repair 대신 `readelf` 로 외부 라이브러리가 libc 계열뿐이고 glibc 요구가 태그 이하인지 확인한 뒤 `wheel tags` 로 태그만 바꾼다(`wheel==0.48.0`) |
-| `scripts/arm64_test.sh` | `python-wheels` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
+| `scripts/arm64_test.sh` | `python-release` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
 | `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |
