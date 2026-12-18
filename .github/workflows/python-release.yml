@@ -40,6 +40,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 # 정식판은 개발판과 다른 묶음: 묶음마다 대기 실행은 하나뿐이라 같은 묶음이면 다음 병합이 대기 중인 정식판을 취소한다.
 concurrency:
   group: python-release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && github.run_id || format('cut-{0}', github.ref)) || github.ref }}
