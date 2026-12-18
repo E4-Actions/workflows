@@ -99,10 +99,12 @@ def decide(env: Mapping[str, str], tags: set[str], workflows_differ: bool = Fals
     release = {"channel": "release", "version": env["NEXT"], "tag": tag, "create_tag": "true"}
     if branch != default:
         return result("release", f"{branch} 브랜치라 전체 빌드", **release)
+    if env.get("FORCE_FULL_BUILD") == "true":
+        return result("release", "수동 전체 빌드 요청(force_full_build)", **release)
     if not dev:
         return result("release", f"개발판 표기가 없어 전체 빌드: {env['LABEL']}", **release)
     return result(
-        "release", "main 빌드 재사용 시도", reuse="true", dev_label=env["LABEL"], dev_version=dev.group(1), **release
+        "release", "main 개발판 승격(미존재 시 중단)", reuse="true", dev_label=env["LABEL"], dev_version=dev.group(1), **release
     )
 
 
@@ -141,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(f"환경 변수 없음: {', '.join(missing)}", file=sys.stderr)
         return 2
-    env = {k: os.environ[k] for k in ENV_KEYS}
+    env = {k: os.environ[k] for k in ENV_KEYS} | {"FORCE_FULL_BUILD": os.environ.get("FORCE_FULL_BUILD", "false")}
     if not re.fullmatch(r"[0-9a-f]{40}", env["SHA"]):
         print(f"SHA 는 40자 커밋 sha: {env['SHA']}", file=sys.stderr)
         return 2

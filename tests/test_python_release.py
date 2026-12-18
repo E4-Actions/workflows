@@ -9,14 +9,14 @@ import workflow_graph as graph
 
 TEXT = (graph.WF_DIR / "python-release.yml").read_text(encoding="utf-8")
 JOBS = graph.jobs("python-release")
-FULL = {"build", "test", "image-check", "publish", "image"}
+FULL = {"verify", "image-check", "publish", "image"}
 
 
 def run(mode, *, image="ghcr.io/o/app", fail=(), reused=None):
     """`plan` 이 고른 mode 로 그래프를 돌려 성공한 job 과 전체 결과를 돌려준다."""
     plan = {"mode": mode, "channel": {"dev": "dev", "release": "release"}.get(mode, ""), "reuse": "false" if reused is None else "true"}
     values = {f"needs.plan.outputs.{k}": v for k, v in plan.items()} | {"needs.plan.outputs.config": {"image": image}}
-    result = graph.simulate("python-release", values, fail=fail, outputs={"promote": {"reused": reused or ""}})
+    result = graph.simulate("python-release", values, fail=fail)
     return {j for j, r in result.items() if r == "success"} - {"plan"}, result
 
 
@@ -39,13 +39,18 @@ def test_nothing_runs_without_channel(mode):
 
 
 def test_library_without_image():
-    assert run("dev", image="")[0] == {"build", "test", "publish", "prune"}
+    assert run("dev", image="")[0] == {"verify", "publish", "prune"}
 
 
-@pytest.mark.parametrize("broken", ["plan", "build", "test", "image-check"])
+@pytest.mark.parametrize("broken", ["plan", "verify", "image-check"])
 def test_failure_before_publish_uploads_nothing(broken):
     ran, _ = run("dev", fail=(broken,))
     assert not ran & {"publish", "image", "prune"}
+
+
+def test_verify_failure_skips_image_check():
+    ran, _ = run("dev", fail=("verify",))
+    assert not ran & {"image-check", "publish", "image", "prune"}
 
 
 @pytest.mark.parametrize("broken", ["publish", "image"])
@@ -58,12 +63,12 @@ def test_reused_dev_build_skips_compile_and_full_test():
     assert run("release", reused="true", image="")[0] == {"promote", "publish"}
 
 
-def test_unusable_dev_build_goes_through_full_build():
-    assert run("release", reused="false")[0] == FULL | {"promote"}
+def test_force_full_build_goes_through_full_build():
+    assert run("release")[0] == FULL
 
 
 @pytest.mark.parametrize("broken", ["plan", "promote"])
-def test_failed_promote_neither_builds_nor_releases(broken):
+def test_failed_promote_stops_immediately_without_full_build(broken):
     assert run("release", reused="true", fail=(broken,))[0] <= {"plan"}
 
 
@@ -72,17 +77,14 @@ def test_failed_release_leaves_no_image_tag():
 
 
 def test_promote_selects_jobs():
-    def promote(wait, check="", image="ghcr.io/o/app", fail=()):
+    def promote(image="ghcr.io/o/app", fail=()):
         values = {"inputs.config": {"image": image}}
-        outputs = {"wait": {"reuse": wait}, "check": {"reuse": check}}
-        result = graph.simulate("promote", values, outputs=outputs, fail=fail)
+        result = graph.simulate("promote", values, fail=fail)
         return {j for j, r in result.items() if r == "success"}
 
-    assert promote("false") == {"wait"}
-    assert promote("true", "false") == {"wait", "check"}
-    assert promote("true", "true") == {"wait", "check", "test", "image"}
-    assert promote("true", "true", image="") == {"wait", "check", "test"}
-    assert promote("true", "true", fail=("check",)) == {"wait"}
+    assert promote() == {"check", "test", "image"}
+    assert promote(image="") == {"check", "test"}
+    assert promote(fail=("check",)) == set()
 
 
 def test_called_permissions_fit_documented_caller():
@@ -121,7 +123,7 @@ def test_tag_is_only_made_by_publish_with_plan_decision():
 
 def test_app_secrets_stay_away_from_hook_stages():
     with_secret = {n for n, body in JOBS.items() if "secrets.dist_app" in body}
-    assert with_secret == {"build", "publish"}
+    assert with_secret == {"verify", "publish"}
     assert "secrets: inherit" not in graph.code(TEXT)
 
 

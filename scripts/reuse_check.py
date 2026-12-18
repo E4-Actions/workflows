@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""정식판을 낼 커밋의 개발판(main 빌드)을 다시 쓸 수 있는지 판정, wheel·이미지 고정.
+"""정식판을 낼 커밋의 개발판(main 빌드)을 확인하고 wheel·이미지 고정.
 
-- `wait`: 같은 커밋의 개발판 실행이 돌고 있으면 끝나길 기다림(상한 초과면 재사용 안 함).
 - `check`: 개발판 Release 의 커밋(40자)·플랫폼별 wheel, 이미지의 플랫폼·커밋 라벨·판 라벨을 확인하고 wheel 을 받음.
   개발판은 시험을 통과해야만 올라가므로 있다는 것이 통과 증거.
-어느 하나라도 없거나 조회에 실패하면 오류가 아니라 `reuse=false` 와 이유를 내고 성공(전체 빌드로 진행).
+어느 하나라도 없거나 조회에 실패하면 종료 코드 1로 즉시 중단(전체 빌드가 필요하면 force_full_build=true 또는 태그 push 사용).
 
 인증: 환경 변수 GH_TOKEN(gh), 이미지는 docker 로그인. 저장소는 GITHUB_REPOSITORY.
-예: python3 reuse_check.py wait --run-id 1 --sha <40자> --branch main --limit-minutes 45
-    CONFIG='{...}' python3 reuse_check.py check --sha <40자> --label 0.3.1.dev1-gabc1234 --version 0.3.1.dev1 --out reuse
-종료 코드: 0 판정 끝(재사용 여부는 출력), 2 사용법 오류.
+예: CONFIG='{...}' python3 reuse_check.py check --sha <40자> --label 0.3.1.dev1-gabc1234 --version 0.3.1.dev1 --out reuse
+종료 코드: 0 성공(재사용 준비 끝), 1 개발판 미존재·불일치, 2 사용법 오류.
 """
 
 from __future__ import annotations
@@ -22,21 +20,13 @@ import os
 import re
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 
-POLL_SECONDS = 30
-# 부르는 job 의 제한 시간(120분)보다 짧아야 전체 빌드로 넘어갈 수 있음
-MAX_WAIT_MINUTES = 110
-# 조회가 이만큼 잇달아 실패하면 기다리기를 그만둠
-MAX_FAILURES = 3
 REVISION = "org.opencontainers.image.revision"
 VERSION = "org.opencontainers.image.version"
 
 Runner = Callable[[list[str]], str]
-sleep = time.sleep
-clock = time.monotonic
 
 
 class NotReusable(Exception):
@@ -69,33 +59,6 @@ def parse_json(text: str, what: str) -> dict:
 
 def gh_json(run: Runner, path: str) -> dict:
     return parse_json(run(["gh", "api", path]), path)
-
-
-# --- wait ---
-
-
-def wait_for_dev(run: Runner, repo: str, run_id: str, sha: str, branch: str, limit: float) -> str:
-    """같은 워크플로·같은 커밋의 push 실행이 모두 끝날 때까지 대기. 결과 설명을 돌려줌."""
-    workflow = gh_json(run, f"repos/{repo}/actions/runs/{run_id}")["workflow_id"]
-    url = f"repos/{repo}/actions/workflows/{workflow}/runs?event=push&branch={branch}&head_sha={sha}&per_page=20"
-    start, failures = clock(), 0
-    while True:
-        try:
-            runs = gh_json(run, url).get("workflow_runs", [])
-            failures = 0
-        except NotReusable:
-            failures += 1
-            if failures >= MAX_FAILURES:
-                raise
-            runs = None
-        if runs is not None:
-            active = [r for r in runs if r.get("status") != "completed"]
-            if not active:
-                return "기다릴 개발판 실행 없음" if not runs else f"개발판 실행 끝남({runs[0].get('conclusion')})"
-            print(f"개발판 실행 대기: {active[0].get('id')} {active[0].get('status')}", file=sys.stderr, flush=True)
-        if clock() - start + POLL_SECONDS > limit:
-            raise NotReusable(f"개발판 실행이 {limit / 60:g}분 안에 끝나지 않음")
-        sleep(POLL_SECONDS)
 
 
 # --- check ---
@@ -174,13 +137,6 @@ def check_image(run: Runner, config: dict, sha: str, label: str, version: str) -
 # --- 입구 ---
 
 
-def wait_minutes(text: str) -> float:
-    value = float(text)
-    if not 0 <= value <= MAX_WAIT_MINUTES:
-        raise argparse.ArgumentTypeError(f"0~{MAX_WAIT_MINUTES} 분이어야 함: {text}")
-    return value
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     common = argparse.ArgumentParser(add_help=False)
@@ -188,10 +144,6 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--github-output", type=Path, help="`<이름>=<값>` 을 덧붙일 파일")
     common.add_argument("--summary", type=Path, help="실행 요약을 덧붙일 파일")
     sub = parser.add_subparsers(dest="command", required=True)
-    wait = sub.add_parser("wait", parents=[common], help="같은 커밋의 개발판 실행이 끝나길 대기")
-    wait.add_argument("--run-id", required=True, help="지금 실행 id(같은 워크플로를 찾는 데 씀)")
-    wait.add_argument("--branch", required=True, help="개발판을 만드는 기본 브랜치")
-    wait.add_argument("--limit-minutes", type=wait_minutes, default=45, help="기다릴 상한(분, 기본 45, 최대 110)")
     check = sub.add_parser("check", parents=[common], help="개발판 확인·wheel 받기(환경 변수 CONFIG 필요)")
     check.add_argument("--label", required=True, help="개발판 표기(X.Y.Z.devN-g<sha7>)")
     check.add_argument("--version", required=True, help="개발판 판(X.Y.Z.devN)")
@@ -206,28 +158,37 @@ def main(argv: list[str] | None = None, run: Runner = run_command) -> int:
         print("--sha 는 40자 커밋, 환경 변수 GITHUB_REPOSITORY 필요", file=sys.stderr)
         return 2
     result = {"reuse": "true", "reason": "", "image_sources": "{}"}
+    exit_code = 0
     try:
-        if args.command == "wait":
-            result["reason"] = wait_for_dev(run, repo, args.run_id, args.sha, args.branch, args.limit_minutes * 60)
-        else:
-            config = json.loads(os.environ["CONFIG"])
-            wheels = pick_wheels(check_release(run, repo, args.sha, args.label), config, args.version)
-            sources = check_image(run, config, args.sha, args.label, args.version) if config["image"] else {}
-            download_wheels(run, repo, args.label, wheels, args.out)
-            result |= {"reason": f"main 빌드 {args.label} 재사용", "image_sources": json.dumps(sources)}
+        config = json.loads(os.environ["CONFIG"])
+        wheels = pick_wheels(check_release(run, repo, args.sha, args.label), config, args.version)
+        sources = check_image(run, config, args.sha, args.label, args.version) if config["image"] else {}
+        download_wheels(run, repo, args.label, wheels, args.out)
+        result |= {"reason": f"main 빌드 {args.label} 재사용", "image_sources": json.dumps(sources)}
     except NotReusable as exc:
-        result |= {"reuse": "false", "reason": " ".join(str(exc).split())}
+        detail = " ".join(str(exc).split())
+        reason = (
+            f"개발판({args.label})을 찾을 수 없음({detail}) — "
+            "개발판 실행이 실패했거나 아직 진행 중인지 확인. "
+            "전체 빌드가 필요하면 force_full_build=true 또는 vX.Y.Z 태그 push 사용"
+        )
+        result |= {"reuse": "false", "reason": reason}
+        exit_code = 1
     except KeyError as exc:
-        result |= {"reuse": "false", "reason": f"응답·설정에 항목 없음: {exc}"}
+        reason = f"응답·설정에 항목 없음: {exc}"
+        result |= {"reuse": "false", "reason": reason}
+        exit_code = 1
+    if exit_code != 0:
+        print(f"::error title=reuse-check::{result['reason']}", file=sys.stderr)
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as out:
             out.writelines(f"{key}={value}\n" for key, value in result.items())
-    if args.summary and (result["reuse"] == "false" or args.command == "check"):
-        line = result["reason"] if result["reuse"] == "true" else f"전체 빌드로 진행: {result['reason']}"
+    if args.summary:
+        line = result["reason"] if exit_code == 0 else f"승격 중단: {result['reason']}"
         with args.summary.open("a", encoding="utf-8") as out:
             out.write(f"- {line}\n")
     print(json.dumps(result, ensure_ascii=False))
-    return 0
+    return exit_code
 
 
 def _utf8_streams() -> None:

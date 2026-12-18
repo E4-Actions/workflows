@@ -100,7 +100,7 @@ on:
         type: string
         required: true
       stage:
-        description: "all(전부, 기본) · build(입력 검사·빌드·아티팩트 업로드만) · finish(같은 실행의 아티팩트로 시험·Release·배포) · test(finish 의 시험만) · publish(finish 의 Release·배포만. 시험 통과 확인은 호출 쪽 몫). 나눠 부르면 각각 다른 동시 실행 묶음을 쓴다"
+        description: "all(전부, 기본) · build(입력 검사·빌드·아티팩트 업로드만) · verify(빌드+시험, 릴리스 없음) · finish(같은 실행의 아티팩트로 시험·Release·배포) · test(finish 의 시험만) · publish(finish 의 Release·배포만. 시험 통과 확인은 호출 쪽 몫). 나눠 부르면 각각 다른 동시 실행 묶음을 쓴다"
         type: string
         default: all
       create_tag:
@@ -268,7 +268,7 @@ jobs:
         run: |
           set -eu
           fail() { echo "입력 오류: $1" >&2; exit 1; }
-          case "$STAGE" in all | build | finish | test | publish) ;; *) fail "stage 는 all·build·finish·test·publish: $STAGE" ;; esac
+          case "$STAGE" in all | build | finish | test | publish | verify) ;; *) fail "stage 는 all·build·finish·test·publish·verify: $STAGE" ;; esac
           grep -Eq '^[0-9a-f]{40}$' <<< "$REF" || fail "ref 는 40자 커밋 sha 여야 함: $REF"
           case "$CHANNEL" in
             dev)
@@ -331,7 +331,7 @@ jobs:
   build:
     name: build (${{ matrix.os }})
     needs: check-inputs
-    if: ${{ inputs.stage == 'all' || inputs.stage == 'build' }}
+    if: ${{ inputs.stage == 'all' || inputs.stage == 'build' || inputs.stage == 'verify' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.build_timeout_minutes }}
     strategy:
@@ -747,7 +747,7 @@ jobs:
   release:
     needs: [check-inputs, build, test, test-arm64]
     # stage=publish 만 시험이 건너뛰어진 채로 돈다(호출 쪽이 같은 실행의 stage=test 통과를 확인)
-    if: ${{ !cancelled() && inputs.stage != 'build' && inputs.stage != 'test' && needs.check-inputs.result == 'success' && (inputs.stage == 'publish' || (needs.test.result == 'success' && (needs.test-arm64.result == 'success' || needs.test-arm64.result == 'skipped'))) }}
+    if: ${{ !cancelled() && inputs.stage != 'build' && inputs.stage != 'test' && inputs.stage != 'verify' && needs.check-inputs.result == 'success' && (inputs.stage == 'publish' || (needs.test.result == 'success' && (needs.test-arm64.result == 'success' || needs.test-arm64.result == 'skipped'))) }}
     runs-on: ${{ inputs.runner_linux }}
     timeout-minutes: 10
     # Release 생성·파일 첨부

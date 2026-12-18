@@ -41,7 +41,7 @@
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
 | `scripts/workflows_guard.py` | 워크플로 파일이 기본 브랜치와 다른 커밋의 태그·Release 생성 제한(403) 확인과 할 일 안내 |
 | `.github/workflows/promote.yml` | 개발판 재사용: 확인 → wheel·이미지의 판 번호만 교체 → 설치·기동 확인(python-release 가 부름) |
-| `scripts/reuse_check.py` | 같은 커밋의 개발판 실행 대기와 재사용 판정·wheel 받기 |
+| `scripts/reuse_check.py` | 같은 커밋의 개발판 Release·이미지 확인 및 wheel 받기(없으면 즉시 실패) |
 | `scripts/promote_wheel.py` | wheel·설치된 패키지의 판 번호만 교체하고 나머지가 그대로인지 대조 |
 | `scripts/promote_image.py` | 개발판 이미지에 판 교체 계층 하나를 더해 digest 로 올리고 확인, 마지막에 태그 |
 | `scripts/create_tag.sh` | Release 직전의 정식 주석 태그 생성(같은 커밋이면 통과, 다른 커밋이면 실패) |
@@ -170,10 +170,9 @@ jobs:
 - 호출 파일에 `concurrency` 를 두지 않는다. 동시 실행 묶음은 공용 쪽이 정한다(개발판과 정식판이 다른 묶음).
 - 호출 저장소 변수: `RUNNER_LIGHT`(가벼운 job 의 러너 라벨), `ARC_STATUS_URL`(역할 → 러너 라벨 주소). 선택 `QUAY_MIRROR`·`BUILD_CACHE`.
 - 정식판은 기본 브랜치나 `release/*` 에서 `dry_run=false` 로 수동 실행한다. 태그는 시험·이미지 검사가 끝난 뒤 Release 직전에 단다.
-- 기본 브랜치에서 내는 정식판은 다시 빌드하지 않는다. 같은 커밋의 개발판(Release·이미지)을 확인해 패키지 정보란의 판 번호만 바꾸고,
+- 기본 브랜치에서 내는 정식판은 다시 빌드하지 않는다. 개발판 완료 뒤 실행하면 같은 커밋의 개발판(Release·이미지)을 확인해 패키지 정보란의 판 번호만 바꾸고,
   모든 플랫폼에 설치해 판·기동을 확인한 뒤 배포한다(pytest·`install_check` 는 개발판에서 통과했으므로 생략).
-  개발판이 아직 만들어지는 중이면 `dev_wait_minutes`(기본 45, 최대 110)까지 기다린다. 개발판이 없거나 커밋·라벨·wheel 이 맞지 않으면
-  이유를 실행 요약에 남기고 전체 빌드로 간다. `release/*` 와 태그 push 는 언제나 전체 빌드다.
+  개발판이 없거나 실패했으면 자동으로 전체 빌드로 넘어가지 않고 즉시 실패한다. 개발판 없이 처음부터 빌드하려면 `force_full_build=true` 로 수동 실행하거나 `release/*` · 태그 push 를 쓴다.
 - **워크플로 파일이 기본 브랜치와 다른 커밋**에서는 수동 실행으로 정식판을 낼 수 없다(옛 판에서 갈라진 `release/*`, 실행 직전에 main 의 워크플로가 바뀐 경우).
   GitHub 은 대상 커밋의 `.github/workflows/` 가 지금 기본 브랜치와 다르면 기본 토큰(`GITHUB_TOKEN`)으로 새 태그·Release 를 만들지 못하게 막고
   (403 "Resource not accessible by integration"), 이 권한은 워크플로에서 줄 수 없다. 실행은 빌드 전에 멈추고 아래 명령을 판·커밋을 채워 알려 준다
@@ -194,7 +193,7 @@ jobs:
   ```
 
 - 중간에 실패하면 "실패한 job 만 다시 실행"을 쓴다. 정식 태그까지 달린 뒤의 전체 다시 실행은 이미 정식판인 커밋이라 거부된다.
-- 전체 빌드 순서: build → test·이미지 검사 병행 → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
+- 전체 빌드 순서: `verify`(build → test) → 이미지 검사(필요 시) → 태그·Release·공개 배포 → 이미지 올리기 → 개발판 정리(개발판만).
 
 ### 설정 파일(`.github/config/`)
 
