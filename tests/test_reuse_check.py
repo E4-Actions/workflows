@@ -71,7 +71,7 @@ class Remote:
 
 @pytest.fixture
 def check(tmp_path, monkeypatch, capsys):
-    def call(remote, **config):
+    def call(remote, *, expect_rc=0, **config):
         monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
         monkeypatch.setenv("CONFIG", json.dumps(CONFIG | config))
         out, summary = tmp_path / "out", tmp_path / "summary"
@@ -79,11 +79,12 @@ def check(tmp_path, monkeypatch, capsys):
             "check", "--sha", SHA, "--label", LABEL, "--version", DEV, "--out", str(tmp_path / "wheels"),
             "--github-output", str(out), "--summary", str(summary),
         ], run=remote)
-        assert rc == 0
-        result = json.loads(capsys.readouterr().out)
+        assert rc == expect_rc
+        captured = capsys.readouterr()
+        result = json.loads(captured.out)
         assert dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines()) == result
         assert len(summary.read_text(encoding="utf-8").splitlines()) == 1
-        return result
+        return result, summary.read_text(encoding="utf-8"), captured.err
 
     return call
 
@@ -92,7 +93,7 @@ def check(tmp_path, monkeypatch, capsys):
 def test_matching_dev_build_is_reused(check, tmp_path, wrap):
     remote = Remote()
     remote.images = platform_image("amd64", "1", wrap=wrap) | platform_image("arm64", "2", wrap=wrap)
-    result = check(remote)
+    result, _, _ = check(remote)
     assert result["reuse"] == "true"
     assert json.loads(result["image_sources"]) == {"linux/amd64": "sha256:" + "1" * 64, "linux/arm64": "sha256:" + "2" * 64}
     got = {str(p.relative_to(tmp_path / "wheels")): p.read_bytes() for p in (tmp_path / "wheels").rglob("*.whl")}
@@ -105,14 +106,14 @@ def test_matching_dev_build_is_reused(check, tmp_path, wrap):
 
 def test_library_without_image_never_calls_docker(check):
     remote = Remote()
-    result = check(remote, image="")
+    result, _, _ = check(remote, image="")
     assert result["reuse"] == "true" and result["image_sources"] == "{}" and remote.docker_calls == 0
 
 
 def test_single_platform_image(check):
     remote = Remote()
     remote.manifest = {"digest": "sha256:" + "1" * 64}
-    result = check(remote, image_platforms="linux/amd64")
+    result, _, _ = check(remote, image_platforms="linux/amd64")
     assert json.loads(result["image_sources"]) == {"linux/amd64": "sha256:" + "1" * 64}
 
 
@@ -152,70 +153,17 @@ def _pruned_wheel(r):
         lambda r: r.images.clear(),
     ],
 )
-def test_any_mismatch_means_full_build(check, change):
+def test_any_mismatch_fails_immediately(check, change):
     remote = Remote()
     change(remote)
-    result = check(remote)
+    result, summary_text, err_text = check(remote, expect_rc=1)
     assert result["reuse"] == "false" and result["reason"]
     assert result["image_sources"] == "{}"
+    assert "승격 중단:" in summary_text
+    assert "::error title=reuse-check::" in err_text
 
 
-# --- wait ---
-
-
-class Runs:
-    """조회할 때마다 다음 상태를 주는 실행 목록. None 은 조회 실패."""
-
-    def __init__(self, *states):
-        self.states, self.urls = list(states), []
-
-    def __call__(self, args):
-        if args[2] == "repos/o/app/actions/runs/7":
-            return json.dumps({"workflow_id": 42})
-        self.urls.append(args[2])
-        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
-        if state is None:
-            raise reuse_check.NotReusable("HTTP 502")
-        return json.dumps({"workflow_runs": [{"id": 1, "status": s, "conclusion": "success"} for s in state]})
-
-
-@pytest.fixture
-def wait(monkeypatch, capsys):
-    def call(runs, minutes="2"):
-        now = [0.0]
-        monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
-        monkeypatch.setattr(reuse_check, "clock", lambda: now[0])
-        monkeypatch.setattr(reuse_check, "sleep", lambda s: now.__setitem__(0, now[0] + s))
-        argv = ["wait", "--run-id", "7", "--sha", SHA, "--branch", "main", "--limit-minutes", minutes]
-        assert reuse_check.main(argv, run=runs) == 0
-        return json.loads(capsys.readouterr().out)["reuse"], now[0]
-
-    return call
-
-
-@pytest.mark.parametrize(
-    ("states", "reuse", "seconds"),
-    [
-        ([[]], "true", 0),
-        ([["completed"]], "true", 0),
-        ([["queued"], ["in_progress"], ["completed"]], "true", 60),
-        ([["completed", "in_progress"], ["completed", "completed"]], "true", 30),
-        ([["in_progress"], None, ["completed"]], "true", 60),
-        ([None], "false", 60),
-        ([["in_progress"]], "false", 120),
-    ],
-)
-def test_wait(wait, states, reuse, seconds):
-    runs = Runs(*states)
-    assert wait(runs) == (reuse, seconds)
-    assert all("/workflows/42/runs?" in u and f"head_sha={SHA}" in u and "event=push" in u for u in runs.urls)
-
-
-@pytest.mark.parametrize(("sha", "minutes"), [("a" * 7, "1"), (SHA, "111")])
-def test_bad_arguments(monkeypatch, sha, minutes):
+def test_bad_arguments(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/app")
-    argv = ["wait", "--run-id", "7", "--sha", sha, "--branch", "main", "--limit-minutes", minutes]
-    try:
-        assert reuse_check.main(argv, run=Runs([])) == 2
-    except SystemExit as stop:
-        assert stop.code == 2
+    argv = ["check", "--sha", "a" * 7, "--label", LABEL, "--version", DEV, "--out", str(tmp_path / "w")]
+    assert reuse_check.main(argv, run=Remote()) == 2

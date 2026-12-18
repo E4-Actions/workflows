@@ -4,9 +4,9 @@
 #  - 수동 실행(dry_run=false, 기본 브랜치나 release/*): 다음 정식판. 태그는 확인이 모두 끝난 뒤 Release 직전에 단다
 #  - 수동 실행(dry_run=true): 다음 판과 설정만 확인
 #  - vX.Y.Z 태그 push: 그 커밋을 전체 빌드해 정식판
-# 순서: build → test 와 image-check 병행 → publish(태그 → Release → 공개 배포) → image(push) → prune(개발판만)
-# 기본 브랜치에서 낸 정식판은 다시 빌드하지 않음: promote(같은 커밋의 개발판을 확인해 판 번호만 교체) → publish → image-tag.
-#  개발판이 없거나 맞지 않으면 이유를 실행 요약에 남기고 위의 전체 빌드로 진행. 판 교체·확인이 실패하면 멈춤
+# 순서: verify(build → test) → image-check(필요 시) → publish(태그 → Release → 공개 배포) → image(push) → prune(개발판만)
+# 기본 브랜치에서 낸 정식판은 다시 빌드하지 않음: promote(같은 커밋의 개발판을 확인해 판 번호만 교체, 없으면 즉시 중단) → publish → image-tag.
+#  개발판 없이 처음부터 빌드하려면 force_full_build=true 또는 vX.Y.Z 태그 push 를 쓴다.
 # 안쪽 부품은 `./` 로 부른다: 이 파일과 같은 커밋의 파일이 쓰인다. 보조 스크립트만 workflows_ref 로 받는다.
 # 러너: 가벼운 일은 호출 저장소 변수 RUNNER_LIGHT, 나머지는 변수 ARC_STATUS_URL 이 답하는 역할별 라벨.
 # 호출 job 의 권한: contents: write, packages: write, actions: read(같은 커밋의 개발판 실행 조회).
@@ -21,9 +21,13 @@ on:
         type: boolean
         default: true
       dev_wait_minutes:
-        description: 정식판을 낼 때 같은 커밋의 개발판 실행이 끝나길 기다릴 상한(분, 최대 110). 넘으면 전체 빌드
+        description: "[deprecated] 더 이상 사용하지 않음(하위 호환용 유지)"
         type: number
         default: 45
+      force_full_build:
+        description: true 면 main 수동 실행에서도 개발판 승격 대신 전체 빌드로 진행
+        type: boolean
+        default: false
       workflows_ref:
         description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
         type: string
@@ -102,6 +106,7 @@ jobs:
           PYTHON: ${{ steps.version.outputs.python }}
           LABEL: ${{ steps.version.outputs.label }}
           IS_RELEASE: ${{ steps.version.outputs.is_release }}
+          FORCE_FULL_BUILD: ${{ inputs.force_full_build }}
         run: python3 .workflows/scripts/release_plan.py --repo . --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
       - id: pick
@@ -109,7 +114,7 @@ jobs:
         with:
           status_url: ${{ vars.ARC_STATUS_URL }}
 
-  # 같은 커밋의 개발판을 확인해 판 번호만 교체(컴파일·전체 시험 없음). 재사용할 수 없으면 성공하고 reused=false
+  # 같은 커밋의 개발판을 확인해 판 번호만 교체(컴파일·전체 시험 없음). 없으면 즉시 실패
   promote:
     needs: plan
     if: needs.plan.outputs.reuse == 'true'
@@ -120,7 +125,6 @@ jobs:
       actions: read
     with:
       workflows_ref: ${{ inputs.workflows_ref }}
-      dev_wait_minutes: ${{ inputs.dev_wait_minutes }}
       ref: ${{ github.sha }}
       version: ${{ needs.plan.outputs.version }}
       dev_version: ${{ needs.plan.outputs.dev_version }}
@@ -130,12 +134,10 @@ jobs:
       runner_linux: ${{ needs.plan.outputs.runner_linux }}
       runner_windows: ${{ needs.plan.outputs.runner_windows }}
 
-  # promote 가 실패했으면 빌드로 넘어가지 않음
-  build:
-    needs: [plan, promote]
-    if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' &&
-      (needs.promote.result == 'skipped' || (needs.promote.result == 'success' && needs.promote.outputs.reused != 'true')) }}
+  # 전체 빌드 + 시험 (stage: verify)
+  verify:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' && needs.plan.outputs.reuse != 'true' }}
     uses: ./.github/workflows/python-wheels.yml
     # 안쪽 release job 의 선언(contents: write)까지 시작 전에 검사됨
     permissions:
@@ -145,34 +147,7 @@ jobs:
       dist_app_private_key: ${{ secrets.dist_app_private_key }}
     with:
       workflows_ref: ${{ inputs.workflows_ref }}
-      stage: build
-      ref: ${{ github.sha }}
-      version: ${{ needs.plan.outputs.version }}
-      channel: ${{ needs.plan.outputs.channel }}
-      release_tag: ${{ needs.plan.outputs.tag }}
-      runner_linux: ${{ needs.plan.outputs.runner_linux }}
-      runner_windows: ${{ needs.plan.outputs.runner_windows }}
-      runner_dist: ${{ needs.plan.outputs.runner_linux }}
-      python_version: ${{ fromJSON(needs.plan.outputs.config).python_version }}
-      uv_version: ${{ fromJSON(needs.plan.outputs.config).uv_version }}
-      build_script: ${{ fromJSON(needs.plan.outputs.config).build_script }}
-      packages: ${{ fromJSON(needs.plan.outputs.config).packages }}
-      linux_arm64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
-      # 공개 배포 입력·App 문제를 빌드 전에 잡는다
-      dist_repo: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
-      dist_expect: ${{ fromJSON(needs.plan.outputs.config).public_expect }}
-      dist_smoke: ${{ fromJSON(needs.plan.outputs.config).public_check }}
-      dist_branch_files: ${{ fromJSON(needs.plan.outputs.config).public_main_files }}
-
-  test:
-    needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    uses: ./.github/workflows/python-wheels.yml
-    permissions:
-      contents: write
-    with:
-      workflows_ref: ${{ inputs.workflows_ref }}
-      stage: test
+      stage: verify
       ref: ${{ github.sha }}
       version: ${{ needs.plan.outputs.version }}
       channel: ${{ needs.plan.outputs.channel }}
@@ -192,11 +167,16 @@ jobs:
       pre_build: ${{ fromJSON(needs.plan.outputs.config).prepare }}
       smoke_command: ${{ fromJSON(needs.plan.outputs.config).smoke }}
       post_install: ${{ fromJSON(needs.plan.outputs.config).install_check }}
+      # 공개 배포 입력·App 문제를 빌드 전에 잡는다
+      dist_repo: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
+      dist_expect: ${{ fromJSON(needs.plan.outputs.config).public_expect }}
+      dist_smoke: ${{ fromJSON(needs.plan.outputs.config).public_check }}
+      dist_branch_files: ${{ fromJSON(needs.plan.outputs.config).public_main_files }}
 
-  # 빌드 입력(platforms·wheels_artifact_*·test_target)은 아래 image 와 같아야 캐시로 검증한 이미지가 그대로 올라간다
+  # verify(test) 통과 뒤에만 이미지 검증. 빌드 입력(platforms·wheels_artifact_*·test_target)은 아래 image 와 같아야 캐시로 검증한 이미지가 그대로 올라간다
   image-check:
-    needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    needs: [plan, verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
     uses: ./.github/workflows/docker-image.yml
     permissions:
       contents: read
@@ -217,11 +197,11 @@ jobs:
 
   # 시험·이미지 검사(재사용이면 promote 의 확인)가 모두 통과한 뒤에만 태그·Release·공개 배포
   publish:
-    needs: [plan, promote, build, test, image-check]
+    needs: [plan, promote, verify, image-check]
     if: >-
       ${{ !cancelled() &&
-      ((needs.promote.result == 'success' && needs.promote.outputs.reused == 'true') ||
-      (needs.test.result == 'success' &&
+      (needs.promote.result == 'success' ||
+      (needs.verify.result == 'success' &&
       (needs.image-check.result == 'success' || (needs.image-check.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')))) }}
     uses: ./.github/workflows/python-wheels.yml
     permissions:
@@ -259,7 +239,7 @@ jobs:
 
   # 검증은 image-check 가 끝냈으므로 같은 캐시로 올리기만 한다
   image:
-    needs: [plan, build, image-check, publish]
+    needs: [plan, verify, image-check, publish]
     if: ${{ !cancelled() && needs.image-check.result == 'success' && needs.publish.result == 'success' }}
     uses: ./.github/workflows/docker-image.yml
     permissions:
@@ -284,7 +264,7 @@ jobs:
   image-tag:
     needs: [plan, promote, publish]
     if: >-
-      ${{ !cancelled() && needs.promote.result == 'success' && needs.promote.outputs.reused == 'true' &&
+      ${{ !cancelled() && needs.promote.result == 'success' &&
       needs.publish.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
     runs-on: ${{ needs.plan.outputs.runner_linux }}
     # 매니페스트만 올림. 실측 전 어림 1분

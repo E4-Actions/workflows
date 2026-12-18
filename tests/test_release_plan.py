@@ -73,6 +73,9 @@ def run(tmp_path, repo, monkeypatch, capsys):
             "mode": "release", "channel": "release", "version": "0.3.1", "tag": "v0.3.1", "reuse": "true", "create_tag": "true",
             "dev_label": "0.3.1.dev2-gbbbbbbb", "dev_version": "0.3.1.dev2",
         }),
+        (DISPATCH | {"FORCE_FULL_BUILD": "true"}, {
+            "mode": "release", "channel": "release", "version": "0.3.1", "tag": "v0.3.1", "reuse": "false", "create_tag": "true",
+        }),
         (DISPATCH | {"REF": "refs/heads/release/0.3"}, {"mode": "release", "tag": "v0.3.1", "reuse": "false", "create_tag": "true"}),
         # 손으로 단 태그: 태그가 이미 있으므로 만들지 않음
         (TAGGED | {"REF": "refs/tags/v0.3.0"}, {"mode": "release", "channel": "release", "version": "0.3.0", "tag": "v0.3.0", "reuse": "false", "create_tag": "false"}),

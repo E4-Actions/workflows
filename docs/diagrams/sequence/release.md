@@ -9,14 +9,18 @@ sequenceDiagram
   participant R as python-release
   participant S as Release·GHCR
   participant P as promote
-  D->>R: 릴리스 실행
-  R->>S: 이 커밋의 개발판 조회
-  alt 개발판 있음
-    R->>P: 개발판 전달
-    P->>P: 판 번호 교체·확인
-    P->>S: 정식판 올리기
-  else 없음·릴리스 브랜치
-    R->>R: 빌드·전체 시험
+  D->>R: 정식판 실행 (개발판 완료 후)
+  alt main 기본 (승격 전용)
+    R->>P: promote (wait 없음)
+    P->>S: 같은 커밋 개발판 조회
+    alt 개발판 있음
+      P->>P: 판 교체·스모크 확인
+      R->>S: 정식판 Release·이미지 태그
+    else 개발판 없음·실패
+      P-->>D: 즉시 실패 (폴백 없음)
+    end
+  else force_full_build · release/* · 태그 push
+    R->>R: verify → image-check → publish
     R->>S: 정식판 올리기
   end
 ```
