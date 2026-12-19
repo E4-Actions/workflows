@@ -23,15 +23,16 @@
 |---|---|
 | `actions/version/` | composite action + `version.py`(표준 라이브러리만). 커밋 기록으로 다음 판 계산 |
 | `actions/pick-runner/` | composite action + `pick_runner.py`(표준 라이브러리만). 러너 상태 주소에 역할 → 러너 라벨을 묻는다. 조회 실패·역할 누락이면 GitHub 러너로 대체하지 않고 실패 |
+| `actions/pr-prepare/` | composite action(`scripts/pr_ops.py`). PR 제목(Conventional Commits·100자)·포크·대상 브랜치·Draft 여부를 검사하고 base/head SHA 와 `auto_merge` 를 출력 |
+| `actions/pr-merge/` | composite action(`scripts/pr_ops.py`). CI 결과에 따라 `merge-queue` 상태 기록·수동 병합 안내·충돌 알림·재검사 `workflow_dispatch`·squash 병합(선택적 App 토큰)을 수행 |
 | `.github/workflows/python-release.yml` | 개발판·정식판 릴리스·wheel/이미지 빌드·검증·배포·정리의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
-| `.github/workflows/python-ci.yml` | PR 검사와 자동 병합(CI). 기본 브랜치에서 돌면 병합 큐, 작업 브랜치에서 돌면 검사만 |
-| `.github/workflows/ci-wake.yml` | PR 이벤트로 병합 큐를 깨움 |
+| `.github/workflows/python-ci.yml` | PR 직접 진입 검사와 자동 병합(CI v2: `prepare` → `plan` → `check` → `merge`). `pr_number` 미지정 수동 실행 시 검사만 |
 | `.github/workflows/prune-dev.yml` | 개발판 Release·태그·이미지 판을 최근 `keep` 개만 남기고 정리 |
-| `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사 |
+| `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사(`E4-Unreal/workflows-unreal` 등 별도 호출용) |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
 | `scripts/setup-gh.sh` | gh 가 없는 Linux x64·arm64 러너(자체 호스팅 ARC 등)에서 gh 를 쓰는 잡(`prune-dev`·`python-release` 의 plan·promote-check·publish·dist-*) 앞에 공식 릴리스 gh 2.106.1 을 sha256 검증 뒤 `$RUNNER_TEMP/gh/bin` 에 설치. gh 가 있으면(GitHub 호스팅 러너) 생략 |
 | `scripts/app_config.py` | 프로그램 저장소의 `.github/config/{build,test,release}.toml` 검사 → 워크플로 입력 JSON |
-| `scripts/merge_queue.py` | 병합 큐의 고르기(`pick`)와 결과 기록·병합(`finish`) |
+| `scripts/pr_ops.py` | PR 직접 진입 준비(`prepare`)와 결과 기록·재검사·squash 병합(`merge`) |
 | `scripts/merge_head.sh` | 기준 커밋에 검사할 커밋을 합침 |
 | `scripts/git_mirror.py` | 비공개 git 의존을 로컬 사본으로 받아 의존성 설치 단계에서 토큰을 없앰 |
 | `scripts/release_plan.py` | 시작 조건과 계산된 판으로 개발판·정식판·확인만·할 일 없음 결정 |
