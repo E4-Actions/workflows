@@ -1,0 +1,52 @@
+name: pr-prepare
+description: PR 제목(Conventional Commits·100자 이하)·포크·대상 브랜치·Draft 여부를 검사하고 base/head SHA 와 auto_merge 를 출력한다.
+inputs:
+  token:
+    description: PR 메타데이터와 기준 브랜치 커밋을 읽을 GitHub 토큰
+    required: true
+  repository:
+    description: 대상 저장소(owner/repo)
+    required: false
+    default: ${{ github.repository }}
+  pr_number:
+    description: PR 번호
+    required: true
+  base_branch:
+    description: 병합 대상 브랜치 이름
+    required: false
+    default: main
+outputs:
+  pr_number:
+    description: 검사한 PR 번호
+    value: ${{ steps.prep.outputs.pr_number }}
+  base_sha:
+    description: 검사 시작 시점의 기준 브랜치 HEAD SHA
+    value: ${{ steps.prep.outputs.base_sha }}
+  head_sha:
+    description: PR HEAD 커밋 SHA
+    value: ${{ steps.prep.outputs.head_sha }}
+  draft:
+    description: Draft PR 여부(true·false)
+    value: ${{ steps.prep.outputs.draft }}
+  auto_merge:
+    description: 통과 시 자동 병합 대상 여부(true·false)
+    value: ${{ steps.prep.outputs.auto_merge }}
+  run_ci:
+    description: CI 실행 대상 여부(true·false)
+    value: ${{ steps.prep.outputs.run_ci }}
+runs:
+  using: composite
+  steps:
+    - id: prep
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ inputs.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+      run: |
+        set -eu
+        python3 -I "$GITHUB_ACTION_PATH/../../scripts/pr_ops.py" prepare \
+          --repo "$REPO" \
+          --number "$PR_NUMBER" \
+          --base-branch "$BASE_BRANCH"

@@ -1,40 +1,39 @@
-# PR 검사와 자동 병합(CI). 프로그램 저장소에는 시작 조건·권한·secret 만 적은 짧은 호출 파일만 둔다.
-#  - 기본 브랜치에서 실행: 병합 큐. PR 하나를 골라 → 최신 기본 브랜치와 합친 상태로 검사 → `automerge` 라벨이 있으면 squash 병합,
-#    없으면 결과(커밋 상태·실패 댓글)만 남김 → 기다리는 PR 이 있으면 다음 실행을 띄움
-#  - 작업 브랜치에서 수동 실행: 큐 없이 그 브랜치를 최신 기본 브랜치와 합친 검사만(큐에서 빠진 워크플로 변경 PR 의 입구)
+# PR 검사와 자동 병합(CI) v2. 프로그램 저장소에는 pull_request·workflow_dispatch 시작 조건·권한·secret 만 적은 짧은 호출 파일을 둔다.
+#  - pr_number 지정 실행(PR 이벤트·재검사 dispatch): prepare → plan → check → merge(App 토큰으로 squash 병합)
+#  - pr_number 미지정 실행(작업 브랜치 수동 실행): plan → check 검사만(워크플로 변경 PR 등)
 # 토큰 나눔
 #  - PR 코드는 check job 에서만 돈다. 이 job 의 GITHUB_TOKEN 은 contents: read 이고 PR 코드를 돌리는 단계에는 어떤 토큰도 넘기지 않는다
 #  - 비공개 의존 토큰은 PR 코드보다 먼저 도는 "비공개 의존 받기" 단계에만 있다(설치는 로컬 사본으로 함)
-#  - 병합용 App 토큰은 PR 코드를 받지 않는 finish job 에서만 발급한다. GITHUB_TOKEN 으로 병합하면 기본 브랜치 push 가
-#    릴리스 워크플로(CD)를 시작하지 않으므로, App secret 이 없으면 시작할 때 멈춘다
-# 호출 job 의 권한: contents: read, pull-requests: write, statuses: write, actions: write
+#  - 병합용 App 토큰은 PR 코드를 받지 않는 merge job 에서만 발급한다. GITHUB_TOKEN 으로 병합하면 기본 브랜치 push 가
+#    릴리스 워크플로(CD)를 시작하지 않으므로, App secret 이 없으면 prepare 에서 멈춘다
+# 호출 job 의 권한: contents: read, pull-requests: write, issues: write, statuses: write, actions: write
 name: python-ci
 
 on:
   workflow_call:
     inputs:
+      pr_number:
+        description: 검사·자동 병합할 PR 번호(빈 값이면 작업 브랜치 검사만 실행)
+        type: string
+        default: ''
       attempt:
-        description: 병합 가능 여부가 계산되지 않은 PR 만 남아 다시 깨울 때의 시도 횟수(호출 파일의 같은 이름 입력을 그대로 넘김)
+        description: 기본 브랜치 변경·mergeable 미정으로 재검사할 때의 시도 횟수
         type: string
         default: '0'
-      label:
-        description: 이 라벨이 있는 PR 만 통과 뒤 자동 병합
+      dispatch_workflow:
+        description: 재검사 시 workflow_dispatch 로 다시 부를 호출 저장소의 워크플로 파일 이름
         type: string
-        default: automerge
-      wake_workflow:
-        description: 다음 PR 차례로 띄울 호출 저장소의 워크플로 파일 이름(이 워크플로를 부르는 파일)
-        type: string
-        default: ci.yml
+        default: pr.yml
       workflows_ref:
-        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        description: 이 저장소의 보조 스크립트·액션을 받을 ref(호출 쪽 `@` 값과 같게)
         type: string
-        default: v1
+        default: v2
     secrets:
       dist_app_id:
-        description: 병합에 쓰는 GitHub App 의 App ID(Contents 쓰기). 큐로 돌면 필수
+        description: 병합에 쓰는 GitHub App 의 App ID(Contents 쓰기). PR 자동 병합에 필수
         required: false
       dist_app_private_key:
-        description: 그 GitHub App 의 개인 키(PEM 전문). 큐로 돌면 필수
+        description: 그 GitHub App 의 개인 키(PEM 전문). PR 자동 병합에 필수
         required: false
       git_credentials:
         description: 비공개 git 의존을 읽을 토큰. 줄마다 `<소유자/저장소>=<토큰>`
@@ -43,29 +42,22 @@ on:
 permissions:
   contents: read
 
-# 큐는 한 번에 하나만. 도는 검사는 끊지 않고, 대기 실행은 GitHub 이 하나만 남긴다(PR 목록은 실행마다 새로 읽음)
-concurrency:
-  group: python-ci-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  # 검사하거나 병합할 PR 고르기(기본 브랜치에서 실행될 때만)
-  pick:
-    if: ${{ github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch }}
+  # PR 메타데이터·제목 규칙 검사 및 기준 브랜치 SHA 고정(PR 이벤트·재검사 dispatch 일 때만)
+  prepare:
+    if: ${{ inputs.pr_number != '' }}
     runs-on: ${{ vars.RUNNER_LIGHT }}
-    # mergeable 계산 대기(PR 마다 최대 60초) 여유
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: write # PR·라벨 이벤트 조회, 충돌 댓글
-      statuses: write # merge-queue 상태
+      pull-requests: read # PR 제목·head·draft·포크 여부 조회
     outputs:
-      number: ${{ steps.pick.outputs.number }}
-      head_sha: ${{ steps.pick.outputs.head_sha }}
-      base_sha: ${{ steps.pick.outputs.base_sha }}
-      action: ${{ steps.pick.outputs.action }}
-      next: ${{ steps.pick.outputs.next }}
-      attempt: ${{ steps.pick.outputs.attempt }}
+      pr_number: ${{ steps.prep.outputs.pr_number }}
+      base_sha: ${{ steps.prep.outputs.base_sha }}
+      head_sha: ${{ steps.prep.outputs.head_sha }}
+      draft: ${{ steps.prep.outputs.draft }}
+      auto_merge: ${{ steps.prep.outputs.auto_merge }}
+      run_ci: ${{ steps.prep.outputs.run_ci }}
     steps:
       - name: 병합용 App secret 확인
         env:
@@ -82,19 +74,17 @@ jobs:
           path: .workflows
           persist-credentials: false
 
-      - name: PR 고르기
-        id: pick
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          LABEL: ${{ inputs.label }}
-          ATTEMPT: ${{ inputs.attempt }}
-        run: python3 -I .workflows/scripts/merge_queue.py pick --repo "$REPO" --label "$LABEL" --attempt "$ATTEMPT"
+      - id: prep
+        uses: ./.workflows/actions/pr-prepare
+        with:
+          token: ${{ github.token }}
+          pr_number: ${{ inputs.pr_number }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}
 
   # 합친 상태의 설정을 읽고 러너를 고른다. PR 의 파일은 읽기만 하고 실행하지 않는다
   plan:
-    needs: pick
-    if: ${{ !cancelled() && (needs.pick.result == 'skipped' || needs.pick.outputs.action == 'check') }}
+    needs: prepare
+    if: ${{ !cancelled() && (needs.prepare.result == 'skipped' || needs.prepare.outputs.run_ci == 'true') }}
     runs-on: ${{ vars.RUNNER_LIGHT }}
     timeout-minutes: 10
     permissions:
@@ -115,7 +105,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.pick.outputs.base_sha || github.event.repository.default_branch }}
+          ref: ${{ needs.prepare.outputs.base_sha || github.event.repository.default_branch }}
           path: app
           fetch-depth: 0
           persist-credentials: false
@@ -123,7 +113,7 @@ jobs:
       - name: 최신 기본 브랜치와 합치기
         id: merge
         env:
-          HEAD_SHA: ${{ needs.pick.outputs.head_sha || github.sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha || github.sha }}
         run: bash .workflows/scripts/merge_head.sh app "$HEAD_SHA"
 
       # 설정 읽기에 tomllib(Python 3.11 이상) 필요
@@ -142,7 +132,7 @@ jobs:
 
   # PR 코드를 실행하는 유일한 job. 여기서 나온 출력은 쓰지 않고 job 의 성공·실패만 본다
   check:
-    needs: [pick, plan]
+    needs: [prepare, plan]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ${{ needs.plan.outputs.runner_linux }}
     # 실측 전 어림: 기존 ci 상한 30분(torch 설치 포함) + Cython wheel 빌드
@@ -229,20 +219,26 @@ jobs:
           BUILD_SCRIPT: ${{ fromJSON(needs.plan.outputs.config).build_script }}
         run: uv run --script "$BUILD_SCRIPT" --out dist/wheels
 
-  # 상태·댓글을 남기고 병합한다. PR 코드를 받지 않고 공용 스크립트만 돈다
-  finish:
-    needs: [pick, plan, check]
-    # 검사가 실패·취소·시간 초과여도 돈다
-    if: ${{ always() && needs.pick.outputs.number != '' }}
+  # 상태·댓글을 남기고 App 토큰으로 직렬 squash 병합한다. PR 코드를 받지 않고 공용 액션만 돈다
+  merge:
+    needs: [prepare, plan, check]
+    if: >-
+      ${{ always()
+      && inputs.pr_number != ''
+      && (needs.prepare.result != 'success'
+          || (needs.prepare.outputs.run_ci == 'true'
+              && (needs.plan.result != 'success' || needs.check.result != 'success' || needs.prepare.outputs.auto_merge == 'true'))) }}
     runs-on: ${{ vars.RUNNER_LIGHT }}
-    timeout-minutes: 10
+    timeout-minutes: 5
+    concurrency:
+      group: merge-main
+      cancel-in-progress: false
     permissions:
       contents: read # 병합은 App 토큰으로만
       pull-requests: write # 댓글
-      statuses: write
-    outputs:
-      next: ${{ steps.finish.outputs.next }}
-      attempt: ${{ steps.finish.outputs.attempt }}
+      issues: write # 충돌·수동 병합 안내·재검사 상한 댓글
+      statuses: write # merge-queue 상태
+      actions: write # 기본 브랜치 변경 시 재검사 workflow_dispatch
     steps:
       - uses: actions/checkout@v4
         with:
@@ -252,10 +248,9 @@ jobs:
           persist-credentials: false
 
       # owner·repositories 를 비우면 이 실행의 저장소 하나로 한정된다.
-      # 발급이 실패해도 다음 단계가 PR 에 이유를 남기고 실패로 끝낸다(기본 토큰으로 병합하지 않음)
       - name: 병합용 App 토큰 발급
         id: app-token
-        if: ${{ needs.pick.outputs.action == 'merge' || needs.check.result == 'success' }}
+        if: ${{ needs.prepare.result == 'success' && needs.plan.result == 'success' && needs.check.result == 'success' }}
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -263,35 +258,39 @@ jobs:
           private-key: ${{ secrets.dist_app_private_key }}
           permission-contents: write
 
-      - name: 결과 기록·병합
-        id: finish
+      - name: 결과 판정
+        id: gate
         env:
-          GH_TOKEN: ${{ github.token }}
-          MERGE_GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          REPO: ${{ github.repository }}
-          LABEL: ${{ inputs.label }}
-          NUMBER: ${{ needs.pick.outputs.number }}
-          HEAD_SHA: ${{ needs.pick.outputs.head_sha }}
-          BASE_SHA: ${{ needs.pick.outputs.base_sha }}
-          ACTION: ${{ needs.pick.outputs.action }}
-          # 준비가 실패하면 check 는 건너뛰므로 준비의 결과를 쓴다
-          CI_RESULT: ${{ needs.plan.result == 'success' && needs.check.result || needs.plan.result }}
-          CI_HEAD: ${{ needs.plan.outputs.head_sha }}
-          CI_BASE: ${{ needs.plan.outputs.base_sha }}
-          ATTEMPT: ${{ inputs.attempt }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          RUN_CI: ${{ needs.prepare.outputs.run_ci }}
         run: |
-          python3 -I .workflows/scripts/merge_queue.py finish --repo "$REPO" --label "$LABEL" --number "$NUMBER" \
-            --head "$HEAD_SHA" --base "$BASE_SHA" --action "$ACTION" --ci-result "$CI_RESULT" \
-            --ci-head "$CI_HEAD" --ci-base "$CI_BASE" --run-url "$RUN_URL" --attempt "$ATTEMPT" --require-merge-token
+          set -eu
+          if [ "$PREPARE_RESULT" != "success" ]; then
+            gate_result="$PREPARE_RESULT"
+          elif [ "$RUN_CI" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$PLAN_RESULT" != "success" ]; then
+            gate_result="$PLAN_RESULT"
+          else
+            gate_result="$CHECK_RESULT"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "result=$gate_result" >> "$GITHUB_OUTPUT"
 
-  # 기다리는 PR 이 있거나 병합 가능 여부가 아직 계산되지 않은 PR 만 남았을 때(시도 상한은 스크립트가 지킴)
-  next:
-    needs: [pick, finish]
-    if: ${{ always() && (needs.finish.outputs.next == 'true' || needs.pick.outputs.next == 'true') }}
-    uses: ./.github/workflows/ci-wake.yml
-    permissions:
-      actions: write
-    with:
-      workflow: ${{ inputs.wake_workflow }}
-      attempt: ${{ needs.finish.outputs.attempt || needs.pick.outputs.attempt || '0' }}
+      - name: 결과 기록·병합
+        if: ${{ steps.gate.outputs.skip != 'true' }}
+        uses: ./.workflows/actions/pr-merge
+        with:
+          token: ${{ github.token }}
+          merge_token: ${{ steps.app-token.outputs.token }}
+          require_merge_token: 'true'
+          pr_number: ${{ needs.prepare.outputs.pr_number || inputs.pr_number }}
+          head_sha: ${{ needs.plan.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          base_sha: ${{ needs.plan.outputs.base_sha || needs.prepare.outputs.base_sha }}
+          gate_result: ${{ steps.gate.outputs.result }}
+          attempt: ${{ inputs.attempt }}
+          dispatch_workflow: ${{ inputs.dispatch_workflow }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}

@@ -1,0 +1,89 @@
+name: pr-merge
+description: CI 결과에 따라 merge-queue 상태를 남기거나 수동 병합 안내·충돌 알림·재검사 workflow_dispatch·squash 병합을 수행한다.
+inputs:
+  token:
+    description: 조회·상태·댓글·workflow_dispatch 에 쓸 GitHub 토큰
+    required: true
+  merge_token:
+    description: squash 병합 요청에만 쓸 별도 토큰(예 GitHub App 토큰). 비면 token 을 쓴다
+    required: false
+    default: ''
+  require_merge_token:
+    description: true 면 merge_token 이 비어 있을 때 병합하지 않고 실패한다
+    required: false
+    default: 'false'
+  repository:
+    description: 대상 저장소(owner/repo)
+    required: false
+    default: ${{ github.repository }}
+  pr_number:
+    description: PR 번호
+    required: true
+  head_sha:
+    description: 검사한 PR HEAD 커밋 SHA
+    required: false
+    default: ''
+  base_sha:
+    description: 검사한 기준 브랜치 커밋 SHA
+    required: false
+    default: ''
+  gate_result:
+    description: 검사 결과(success·failure·cancelled·skipped)
+    required: true
+  run_url:
+    description: 상태·댓글에 연결할 실행 주소
+    required: false
+    default: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  attempt:
+    description: 현재 재검사 시도 횟수
+    required: false
+    default: '0'
+  max_attempts:
+    description: 재검사 최대 시도 횟수
+    required: false
+    default: '5'
+  dispatch_workflow:
+    description: base 변경·mergeable 미정 시 다시 부를 워크플로 파일 이름
+    required: false
+    default: pr.yml
+  base_branch:
+    description: 병합 대상 브랜치 이름
+    required: false
+    default: main
+runs:
+  using: composite
+  steps:
+    - id: merge
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        MERGE_GH_TOKEN: ${{ inputs.merge_token }}
+        REQUIRE_MERGE_TOKEN: ${{ inputs.require_merge_token }}
+        REPO: ${{ inputs.repository }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        HEAD_SHA: ${{ inputs.head_sha }}
+        BASE_SHA: ${{ inputs.base_sha }}
+        GATE_RESULT: ${{ inputs.gate_result }}
+        RUN_URL: ${{ inputs.run_url }}
+        ATTEMPT: ${{ inputs.attempt }}
+        MAX_ATTEMPTS: ${{ inputs.max_attempts }}
+        DISPATCH_WORKFLOW: ${{ inputs.dispatch_workflow }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+      run: |
+        set -eu
+        args=(
+          --repo "$REPO"
+          --number "$PR_NUMBER"
+          --head "$HEAD_SHA"
+          --base "$BASE_SHA"
+          --gate-result "$GATE_RESULT"
+          --run-url "$RUN_URL"
+          --attempt "$ATTEMPT"
+          --max-attempts "$MAX_ATTEMPTS"
+          --dispatch-workflow "$DISPATCH_WORKFLOW"
+          --base-branch "$BASE_BRANCH"
+        )
+        if [ "$REQUIRE_MERGE_TOKEN" = true ]; then
+          args+=(--require-merge-token)
+        fi
+        python3 -I "$GITHUB_ACTION_PATH/../../scripts/pr_ops.py" merge "${args[@]}"
