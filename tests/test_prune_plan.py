@@ -20,6 +20,10 @@ def run(capsys, data, keep=2):
 
 
 def dev(n: int, sha: str = "abc1234") -> str:
+    return f"v0.2.0.dev{n}-g{sha}"
+
+
+def old_dev(n: int, sha: str = "abc1234") -> str:
     return f"0.2.0.dev{n}-g{sha}"
 
 
@@ -32,9 +36,9 @@ def test_keeps_newest_by_number_not_by_text(capsys):
 
 
 def test_release_tags_and_moving_tags_never_deleted(capsys):
-    tags = ["v1.0.0", "v1", "v0.9.0", "1.0.0", dev(1), dev(2), dev(3)]
+    tags = ["v1.0.0", "v1", "v0.9.0", "1.0.0", old_dev(0), dev(1), dev(2), dev(3)]
     _, out = run(capsys, {"tags": tags, "releases": [], "versions": []})
-    assert out["delete_tags"] == [dev(1)]
+    assert out["delete_tags"] == [old_dev(0), dev(1)]
 
 
 def test_only_prerelease_releases_are_candidates(capsys):
@@ -92,7 +96,19 @@ def test_keep_below_one_exits_2(capsys):
 
 
 @pytest.mark.parametrize(
-    "name", ["0.2.0.dev1", "0.2.0-g1234567", "v0.2.0.dev1-gabc", "0.2.0.dev1-gXYZ"]
+    "name", ["0.2.0.dev1", "0.2.0-g1234567", "vv0.2.0.dev1-gabc", "0.2.0.dev1-gXYZ", "v0.2.0"]
 )
 def test_non_dev_names_have_no_key(name):
     assert prune_plan.dev_key(name) is None
+
+
+def test_mixed_old_and_v_prefixed_dev_images_pruned_while_release_kept(capsys):
+    versions = [
+        {"id": 1, "tags": [old_dev(1)]},
+        {"id": 2, "tags": [dev(2)]},
+        {"id": 3, "tags": [dev(3), "v0.2.0"]},
+        {"id": 4, "tags": [dev(4)]},
+        {"id": 5, "tags": [dev(5)]},
+    ]
+    _, out = run(capsys, {"tags": [], "releases": [], "versions": versions})
+    assert [v["id"] for v in out["delete_versions"]] == [1, 2]

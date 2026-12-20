@@ -4,9 +4,9 @@
 입력(stdin JSON): `{"tags": [git 태그 이름], "releases": [{"tag_name", "prerelease"}],
 "versions": [{"id", "tags": [이미지 태그]}]}`. 출력(stdout JSON): `delete_releases`·`delete_tags`·`delete_versions`.
 가드(어기면 계획에 넣지 않음):
-- 개발판 이름(`X.Y.Z.devN-g<sha>`)만 후보. `v*` 정식 태그는 절대 후보가 아님.
+- 개발판 이름(`vX.Y.Z.devN-g<sha>`, 구 `X.Y.Z.devN-g<sha>` 포함)만 후보. `vX.Y.Z` 정식 태그는 절대 후보가 아님.
 - Release 는 `prerelease == true` 인 것만. 정식으로 승격된 개발판은 Release·태그 모두 유지.
-- 이미지는 판(manifest digest) 단위로 지워지므로 태그 중 하나라도 `v*`·`sha-*`·`edge` 면 유지. 태그 없는 판도 유지.
+- 이미지는 판(manifest digest) 단위로 지워지므로 태그 중 하나라도 `vX.Y.Z`·`sha-*`·`edge` 면 유지. 태그 없는 판도 유지.
 - 종류별로 판 번호(X.Y.Z.devN) 상위 `keep` 개를 유지.
 
 예: echo '{"tags":[],"releases":[],"versions":[]}' | python3 prune_plan.py --keep 5
@@ -22,8 +22,8 @@ import re
 import sys
 from typing import TextIO
 
-DEV_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.dev(\d+)-g[0-9a-f]+$")
-PROTECTED_IMAGE_TAG_RE = re.compile(r"^(v.*|sha-.*|edge)$")
+DEV_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)\.dev(\d+)-g[0-9a-f]+$")
+PROTECTED_IMAGE_TAG_RE = re.compile(r"^(v\d+\.\d+\.\d+|sha-.*|edge)$")
 
 
 def dev_key(name: str) -> tuple[int, int, int, int] | None:

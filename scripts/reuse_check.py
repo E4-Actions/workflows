@@ -6,7 +6,7 @@
 어느 하나라도 없거나 조회에 실패하면 종료 코드 1로 즉시 중단(전체 빌드가 필요하면 force_full_build=true 또는 태그 push 사용).
 
 인증: 환경 변수 GH_TOKEN(gh), 이미지는 docker 로그인. 저장소는 GITHUB_REPOSITORY.
-예: CONFIG='{...}' python3 reuse_check.py check --sha <40자> --label 0.3.1.dev1-gabc1234 --version 0.3.1.dev1 --out reuse
+예: CONFIG='{...}' python3 reuse_check.py check --sha <40자> --label v0.3.1.dev1-gabc1234 --version 0.3.1.dev1 --out reuse
 종료 코드: 0 성공(재사용 준비 끝), 1 개발판 미존재·불일치, 2 사용법 오류.
 """
 
@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--summary", type=Path, help="실행 요약을 덧붙일 파일")
     sub = parser.add_subparsers(dest="command", required=True)
     check = sub.add_parser("check", parents=[common], help="개발판 확인·wheel 받기(환경 변수 CONFIG 필요)")
-    check.add_argument("--label", required=True, help="개발판 표기(X.Y.Z.devN-g<sha7>)")
+    check.add_argument("--label", required=True, help="개발판 표기(vX.Y.Z.devN-g<sha7>)")
     check.add_argument("--version", required=True, help="개발판 판(X.Y.Z.devN)")
     check.add_argument("--out", type=Path, required=True, help="wheel 을 아티팩트 이름별 폴더로 받을 곳")
     return parser

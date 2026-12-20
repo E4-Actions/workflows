@@ -65,13 +65,13 @@ def run(tmp_path, repo, monkeypatch, capsys):
 @pytest.mark.parametrize(
     ("changes", "want"),
     [
-        ({}, {"mode": "dev", "channel": "dev", "version": "0.3.1.dev2", "tag": "0.3.1.dev2-gbbbbbbb", "reuse": "false", "create_tag": "false"}),
+        ({}, {"mode": "dev", "channel": "dev", "version": "0.3.1.dev2", "tag": "v0.3.1.dev2-gbbbbbbb", "reuse": "false", "create_tag": "false"}),
         (DISPATCH | {"DRY_RUN": "true"}, {"mode": "dry", "channel": "", "tag": "v0.3.1", "reuse": "false", "create_tag": "false"}),
         # dry run 은 작업 브랜치에서도 됨
         (DISPATCH | {"DRY_RUN": "true", "REF": "refs/heads/feat/x"}, {"mode": "dry", "channel": ""}),
         (DISPATCH, {
             "mode": "release", "channel": "release", "version": "0.3.1", "tag": "v0.3.1", "reuse": "true", "create_tag": "true",
-            "dev_label": "0.3.1.dev2-gbbbbbbb", "dev_version": "0.3.1.dev2",
+            "dev_label": "v0.3.1.dev2-gbbbbbbb", "dev_version": "0.3.1.dev2",
         }),
         (DISPATCH | {"FORCE_FULL_BUILD": "true"}, {
             "mode": "release", "channel": "release", "version": "0.3.1", "tag": "v0.3.1", "reuse": "false", "create_tag": "true",
