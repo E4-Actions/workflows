@@ -9,7 +9,7 @@
 - 기준 태그는 정식 `vX.Y.Z` 만(이동 태그 `v1`·`-rc` 제외). 다음 판은 기준 태그 뒤 커밋으로 계산한다.
   - `!`·`BREAKING CHANGE` → 0.x 는 minor, 1.0 뒤는 major / `feat` → minor / 그 밖(fix·chore·docs·ci 포함) → patch.
   - 태그가 없으면 0.1.0.
-- 개발판 표기: 공통 `0.2.0.dev15-ge56f1a2`(dev 번호 = 기준 태그 뒤 커밋 수), 파이썬 판 `0.2.0.dev15`(PEP 440 은 `-g<sha>` 를 거부), 정식 `0.2.0`.
+- 개발판 표기: git·Release·이미지 태그 `v0.2.0.dev15-ge56f1a2`(dev 번호 = 기준 태그 뒤 커밋 수), `actions/version` 의 `label` 출력 `0.2.0.dev15-ge56f1a2`, 파이썬 판 `0.2.0.dev15`(PEP 440 은 `-g<sha>` 를 거부), 정식 `v0.2.0`.
 - 호출 쪽 워크플로 안에서 이 저장소 파일을 `uses: ./` 로 부를 수 없으므로, 보조 스크립트가 필요한 재사용 워크플로
   (`prune-dev`·`cut-release`)는 `workflows_ref` 입력(기본 `v1`)으로 이 저장소를 `.workflows/` 에 받는다. 호출 쪽 `@` 값과 같게 맞춘다.
 - 재사용 워크플로의 `GITHUB_TOKEN` 권한은 호출 잡의 `permissions` 가 상한이다(낮출 수만 있음). 호출 쪽이 필요한 권한을 명시한다.
@@ -137,7 +137,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'rel
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*', '!v*.dev*']
   workflow_dispatch:
     inputs:
       dry_run:
@@ -338,7 +338,7 @@ jobs:
 | `ref` | 예 | | 빌드할 커밋 sha(40자) |
 | `version` | 예 | | 파이썬 판(dev `X.Y.Z.devN`, release `X.Y.Z`) |
 | `channel` | 예 | | `dev`(프리릴리스) 또는 `release` |
-| `release_tag` | 예 | | dev `X.Y.Z.devN-g<sha7>`, release `vX.Y.Z` |
+| `release_tag` | 예 | | dev `vX.Y.Z.devN-g<sha7>`, release `vX.Y.Z` |
 | `python_version`·`uv_version` | 예 | | 빌드·시험 파이썬, 고정 uv |
 | `build_script` | 예 | | wheel 빌드 스크립트 |
 | `packages` | 예 | | 전부 확장 모듈이어야 하는 import 패키지(공백 구분) |
@@ -624,7 +624,7 @@ RUN --mount=from=wheels,target=/wheels pip install /wheels/${TARGETARCH}/*.whl
 | `workflows_ref` | `v1` | |
 
 secret: `token`(선택, 기본 `github.token`). 호출 잡에 `contents: write`·`packages: write`. 출력은 없다(계획은 step summary).
-가드: 개발판 이름만 후보, Release 는 `prerelease` 인 것만, 이미지 판은 태그에 `v*`·`sha-*`·`edge` 가 하나라도 있거나 태그가 없으면 유지.
+가드: 개발판 이름(`vX.Y.Z.devN-g<sha>`, 구 `X.Y.Z.devN-g<sha>` 포함)만 후보, Release 는 `prerelease` 인 것만, 이미지 판은 태그에 정식 `vX.Y.Z`·`sha-*`·`edge` 가 하나라도 있거나 태그가 없으면 유지.
 이미지 판 삭제에는 토큰이 그 패키지의 admin 권한(패키지 설정의 Actions access)을 가져야 한다.
 
 ## cut-release

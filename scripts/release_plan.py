@@ -77,7 +77,7 @@ def decide(env: Mapping[str, str], tags: set[str], workflows_differ: bool = Fals
             return result("none", "이미 정식 태그가 있는 커밋이라 개발판 없음")
         if not dev:
             raise PlanError(f"개발판 표기 형식 오류: {env['LABEL']}")
-        return result("dev", "기본 브랜치 push", channel="dev", version=env["PYTHON"], tag=env["LABEL"])
+        return result("dev", "기본 브랜치 push", channel="dev", version=env["PYTHON"], tag=f"v{env['LABEL']}")
     if env["EVENT"] != "workflow_dispatch":
         return result("none", f"지원하지 않는 시작 조건: {env['EVENT']}")
 
@@ -104,7 +104,7 @@ def decide(env: Mapping[str, str], tags: set[str], workflows_differ: bool = Fals
     if not dev:
         return result("release", f"개발판 표기가 없어 전체 빌드: {env['LABEL']}", **release)
     return result(
-        "release", "main 개발판 승격(미존재 시 중단)", reuse="true", dev_label=env["LABEL"], dev_version=dev.group(1), **release
+        "release", "main 개발판 승격(미존재 시 중단)", reuse="true", dev_label=f"v{env['LABEL']}", dev_version=dev.group(1), **release
     )
 
 
