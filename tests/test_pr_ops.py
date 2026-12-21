@@ -209,3 +209,88 @@ def test_merge_status_failure_does_not_fail_merged_pr():
     api = FakeApi(routes)
     data, code = ops.pr_merge(api, "o/r", 12, HEAD, BASE, "success")
     assert code == 0 and data["result"] == "merged"
+
+
+def _open_pr_item(
+    number,
+    *,
+    head,
+    created_at,
+    draft=False,
+    head_repo="o/r",
+    base_repo="o/r",
+    base_ref="main",
+    mergeable=True,
+    title=None,
+):
+    return {
+        "number": number,
+        "title": title or f"feat(ci): pr {number}",
+        "created_at": created_at,
+        "draft": draft,
+        "state": "open",
+        "merged": False,
+        "mergeable": mergeable,
+        "head": {"sha": head, "repo": {"full_name": head_repo}},
+        "base": {"ref": base_ref, "repo": {"full_name": base_repo}},
+    }
+
+
+def test_cascade_marks_conflicts_and_dispatches_first_clean_fifo():
+    h20 = "1" * 40
+    h21 = "2" * 40
+    h22 = "3" * 40
+    h23 = "4" * 40
+    h24 = "5" * 40
+    p20 = _open_pr_item(20, head=h20, created_at="2026-01-01T00:00:00Z", mergeable=False)
+    p21 = _open_pr_item(21, head=h21, created_at="2026-01-02T00:00:00Z", mergeable=True)
+    p22 = _open_pr_item(22, head=h22, created_at="2026-01-03T00:00:00Z", mergeable=True)
+    p23 = _open_pr_item(23, head=h23, created_at="2026-01-01T12:00:00Z", draft=True)
+    p24 = _open_pr_item(24, head=h24, created_at="2026-01-01T06:00:00Z", head_repo="fork/r")
+
+    routes = _base_routes(_pr(), main_sha=BASE)
+    routes[("GET", "/repos/o/r/pulls")] = [p22, p21, p20, p23, p24]
+    routes[("GET", "/repos/o/r/pulls/20")] = p20
+    routes[("GET", "/repos/o/r/pulls/21")] = p21
+    routes[("GET", "/repos/o/r/pulls/22")] = p22
+    routes[("GET", f"/repos/o/r/commits/{h20}/statuses")] = []
+    routes[("GET", "/repos/o/r/issues/20/comments")] = []
+    routes[("GET", "/repos/o/r/actions/workflows/pr.yml/runs")] = {"workflow_runs": []}
+
+    api = FakeApi(routes)
+    data, code = ops.pr_merge(api, "o/r", 12, HEAD, BASE, "success", sleep=lambda _: None)
+    assert code == 0 and data["result"] == "merged"
+    cascade = data["cascade"]
+    assert cascade["conflicts"] == [{"number": 20, "marked": True}]
+    assert cascade["dispatched"] == 21
+    dispatches = [c for c in api.calls if c[1].endswith("/workflows/pr.yml/dispatches")]
+    assert len(dispatches) == 1
+    assert dispatches[0][2] == {"ref": "main", "inputs": {"pr": "21", "attempt": "0"}}
+    st20 = [c for c in api.calls if c[1] == f"/repos/o/r/statuses/{h20}" and c[0] == "POST"]
+    assert len(st20) == 1 and st20[0][2]["state"] == "failure" and "conflict" in st20[0][2]["description"]
+
+
+def test_guard_idempotent_skips_already_marked_conflict_and_respects_running_pr():
+    h20 = "1" * 40
+    h21 = "2" * 40
+    p20 = _open_pr_item(20, head=h20, created_at="2026-01-01T00:00:00Z", mergeable=False)
+    p21 = _open_pr_item(21, head=h21, created_at="2026-01-02T00:00:00Z", mergeable=True)
+    routes = {
+        ("GET", "/repos/o/r/commits/main"): {"sha": BASE},
+        ("GET", "/repos/o/r/pulls"): [p20, p21],
+        ("GET", "/repos/o/r/pulls/20"): p20,
+        ("GET", "/repos/o/r/pulls/21"): p21,
+        ("GET", f"/repos/o/r/commits/{h20}/statuses"): [
+            {"context": "merge-queue", "state": "failure", "description": f"conflict base={BASE} main 과 충돌"}
+        ],
+        ("GET", "/repos/o/r/actions/workflows/pr.yml/runs"): {
+            "workflow_runs": [{"status": "in_progress"}]
+        },
+    }
+    api = FakeApi(routes)
+    data, code = ops.pr_guard(api, "o/r", dispatch=True, sleep=lambda _: None)
+    assert code == 0
+    assert data["conflicts"] == [{"number": 20, "marked": False}]
+    assert data["dispatched"] is None
+    assert {"number": 21, "reason": "already-running"} in data["skipped"]
+    assert not any(c[0] == "POST" for c in api.calls)

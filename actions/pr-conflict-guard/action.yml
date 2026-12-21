@@ -1,0 +1,50 @@
+name: pr-conflict-guard
+description: 기준 브랜치 갱신 뒤 열린 PR 의 충돌을 멱등 검사해 merge-queue 실패 상태와 댓글을 남기고, 선택 시 첫 무충돌 PR 을 연쇄 실행한다.
+inputs:
+  token:
+    description: 조회·상태·댓글·workflow_dispatch 에 쓸 GitHub 토큰
+    required: true
+  repository:
+    description: 대상 저장소(owner/repo)
+    required: false
+    default: ${{ github.repository }}
+  base_branch:
+    description: 기준 브랜치 이름
+    required: false
+    default: main
+  dispatch_workflow:
+    description: 연쇄 실행할 워크플로 파일 이름
+    required: false
+    default: pr.yml
+  run_url:
+    description: 상태·댓글에 연결할 실행 주소
+    required: false
+    default: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  dispatch:
+    description: true 면 무충돌 첫 PR 1개를 FIFO 로 workflow_dispatch 한다
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: guard
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ inputs.repository }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+        DISPATCH_WORKFLOW: ${{ inputs.dispatch_workflow }}
+        RUN_URL: ${{ inputs.run_url }}
+        DISPATCH: ${{ inputs.dispatch }}
+      run: |
+        set -eu
+        args=(
+          --repo "$REPO"
+          --base-branch "$BASE_BRANCH"
+          --dispatch-workflow "$DISPATCH_WORKFLOW"
+          --run-url "$RUN_URL"
+        )
+        if [ "$DISPATCH" = true ]; then
+          args+=(--dispatch)
+        fi
+        python3 -I "$GITHUB_ACTION_PATH/../../scripts/pr_ops.py" guard "${args[@]}"

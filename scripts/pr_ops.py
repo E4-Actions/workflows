@@ -8,6 +8,7 @@
 하위 명령:
   prepare  PR 제목(Conventional Commits·100자)·포크·대상 브랜치·Draft 여부를 검사하고 base/head SHA 와 auto_merge 를 출력한다
   merge    CI 결과에 따라 merge-queue 상태를 남기거나, 수동 병합 안내·충돌 알림·재검사 dispatch·squash 병합을 수행한다
+  guard    기준 브랜치 갱신 후 열린 PR 의 충돌을 멱등 검사해 상태·댓글을 남기고(선택 시) 첫 무충돌 PR 을 연쇄 실행한다
 
 토큰은 환경 변수 GH_TOKEN(필수)으로 받는다. squash 병합 PUT 요청에는 MERGE_GH_TOKEN 이 있으면 그 값을 쓰고,
 없으면 GH_TOKEN 을 쓴다(`--require-merge-token` 이면 MERGE_GH_TOKEN 이 비었을 때 실패 상태·댓글을 남기고 exit 1).
@@ -331,6 +332,174 @@ def _skip_reason(pr: dict, head: str, base_branch: str) -> str | None:
     return None
 
 
+def _has_active_run(api: Api, repo: str, workflow: str, head: str) -> bool:
+    """같은 PR head SHA 에 실행 중·대기 중인 워크플로가 있는지 확인한다."""
+    data = (
+        api.call(
+            "GET",
+            f"/repos/{repo}/actions/workflows/{workflow}/runs",
+            head_sha=head,
+            per_page=10,
+        )
+        or {}
+    )
+    runs = data.get("workflow_runs") or []
+    return any(r.get("status") in ("queued", "in_progress", "waiting") for r in runs)
+
+
+def _has_conflict_status(api: Api, repo: str, head: str, base: str) -> bool:
+    """동일 (head_sha, base_sha) 에 이미 conflict 실패 상태가 기록되었는지 확인한다."""
+    statuses = api.call("GET", f"/repos/{repo}/commits/{head}/statuses") or []
+    for st in statuses:
+        if st.get("context") != CONTEXT or st.get("state") != "failure":
+            continue
+        desc = str(st.get("description") or "")
+        if "conflict" in desc and f"base={base}" in desc:
+            return True
+    return False
+
+
+def _eligible_open_prs(
+    api: Api, repo: str, base_branch: str, exclude_number: int | None = None
+) -> list[dict]:
+    """연쇄 실행·충돌 가드 대상 열린 PR 목록을 FIFO(created_at, PR 번호) 순으로 돌려준다."""
+    prs = api.paged(f"/repos/{repo}/pulls", state="open", base=base_branch)
+    eligible: list[dict] = []
+    for pr in prs:
+        num = pr.get("number")
+        if exclude_number is not None and num == exclude_number:
+            continue
+        if pr.get("draft") or pr.get("merged") or pr.get("merged_at"):
+            continue
+        head_obj = pr.get("head") or {}
+        base_obj = pr.get("base") or {}
+        if base_obj.get("ref") != base_branch:
+            continue
+        head_repo = (head_obj.get("repo") or {}).get("full_name") or ""
+        base_repo = (base_obj.get("repo") or {}).get("full_name") or ""
+        if not (head_repo and base_repo and head_repo == base_repo):
+            continue
+        eligible.append(pr)
+    eligible.sort(
+        key=lambda p: (str(p.get("created_at") or ""), int(p.get("number") or 0))
+    )
+    return eligible
+
+
+def _mark_conflict_idempotent(
+    api: Api,
+    repo: str,
+    number: int,
+    head: str,
+    base: str,
+    title: str,
+    base_branch: str,
+    run_url: str = "",
+) -> bool:
+    """동일 (head_sha, base_sha) 에 충돌 상태·댓글이 없을 때만 기록한다."""
+    if _has_conflict_status(api, repo, head, base):
+        return False
+    marker = f"<!-- ci-auto-merge:conflict:{head}:{base[:10]} -->"
+    safe_title = neutralize(title)
+    _safe_set_status(
+        api, repo, head, "failure", "conflict", base, f"{base_branch} 과 충돌", run_url
+    )
+    body = (
+        f"{marker}\nCI 자동 병합 중단: 커밋 `{head[:10]}` 이(가) `{base_branch}`"
+        f"(`{base[:10]}`) 과 충돌. PR `{safe_title}`\n"
+        f"결과 보기: {run_url or '(실행 주소 없음)'}"
+    )
+    comment_once(api, repo, number, marker, body)
+    return True
+
+
+def _cascade_next_prs(
+    api: Api,
+    repo: str,
+    base_branch: str,
+    dispatch_workflow: str,
+    exclude_number: int | None = None,
+    run_url: str = "",
+    dispatch: bool = True,
+    sleep=time.sleep,
+) -> dict:
+    """후속 열린 PR 의 충돌을 즉시 기록하고, 무충돌 첫 PR 1개를 FIFO 로 연쇄 실행한다."""
+    summary: dict = {"conflicts": [], "dispatched": None, "skipped": []}
+    try:
+        current_base = head_sha(api, repo, base_branch)
+        candidates = _eligible_open_prs(
+            api, repo, base_branch, exclude_number=exclude_number
+        )
+    except (ApiError, RuntimeError, *NETWORK_ERRORS) as exc:
+        print(f"경고: 후속 PR 조회 실패: {exc}", file=sys.stderr)
+        summary["error"] = str(exc)
+        return summary
+
+    has_active = False
+    for pr in candidates:
+        num = pr.get("number")
+        head = str((pr.get("head") or {}).get("sha") or "")
+        if not isinstance(num, int) or not SHA_RE.match(head):
+            continue
+        try:
+            detail = _pr_detail(api, repo, num, sleep=sleep)
+            reason = _skip_reason(detail, head, base_branch)
+            if reason is not None:
+                summary["skipped"].append({"number": num, "reason": reason})
+                continue
+            mergeable = detail.get("mergeable")
+            if mergeable is False:
+                marked = _mark_conflict_idempotent(
+                    api,
+                    repo,
+                    num,
+                    head,
+                    current_base,
+                    str(detail.get("title") or pr.get("title") or ""),
+                    base_branch,
+                    run_url=run_url,
+                )
+                summary["conflicts"].append({"number": num, "marked": marked})
+                continue
+            if mergeable is None:
+                summary["skipped"].append({"number": num, "reason": "mergeable-unknown"})
+                continue
+            if dispatch and summary["dispatched"] is None and not has_active:
+                if _has_active_run(api, repo, dispatch_workflow, head):
+                    has_active = True
+                    summary["skipped"].append({"number": num, "reason": "already-running"})
+                    continue
+                _dispatch_ci(api, repo, dispatch_workflow, base_branch, num, 0)
+                summary["dispatched"] = num
+        except (ApiError, RuntimeError, *NETWORK_ERRORS) as exc:
+            print(f"경고: 후속 PR #{num} 처리 실패: {exc}", file=sys.stderr)
+            summary["skipped"].append({"number": num, "reason": f"error:{exc}"})
+    return summary
+
+
+def pr_guard(
+    api: Api,
+    repo: str,
+    base_branch: str = "main",
+    dispatch_workflow: str = "pr.yml",
+    run_url: str = "",
+    dispatch: bool = False,
+    sleep=time.sleep,
+) -> tuple[dict, int]:
+    """기준 브랜치 갱신 뒤 열린 PR 들의 충돌을 멱등 검사한다."""
+    data = _cascade_next_prs(
+        api,
+        repo,
+        base_branch,
+        dispatch_workflow,
+        exclude_number=None,
+        run_url=run_url,
+        dispatch=dispatch,
+        sleep=sleep,
+    )
+    return data, (1 if data.get("error") else 0)
+
+
 def pr_merge(
     api: Api,
     repo: str,
@@ -478,7 +647,22 @@ def pr_merge(
             _safe_set_status(
                 api, repo, head, "success", "merged", base, "병합 완료", run_url
             )
-            return {"number": number, "result": "merged", "reason": "merged"}, 0
+            cascade = _cascade_next_prs(
+                api,
+                repo,
+                base_branch,
+                dispatch_workflow,
+                exclude_number=number,
+                run_url=run_url,
+                dispatch=True,
+                sleep=sleep,
+            )
+            return {
+                "number": number,
+                "result": "merged",
+                "reason": "merged",
+                "cascade": cascade,
+            }, 0
         after_base = head_sha(api, repo, base_branch)
         if after_base != base and attempt < max_attempts:
             _dispatch_ci(api, repo, dispatch_workflow, base_branch, number, attempt + 1)
@@ -504,7 +688,22 @@ def pr_merge(
         }, 1
 
     _safe_set_status(api, repo, head, "success", "merged", base, "병합 완료", run_url)
-    return {"number": number, "result": "merged", "reason": "merged"}, 0
+    cascade = _cascade_next_prs(
+        api,
+        repo,
+        base_branch,
+        dispatch_workflow,
+        exclude_number=number,
+        run_url=run_url,
+        dispatch=True,
+        sleep=sleep,
+    )
+    return {
+        "number": number,
+        "result": "merged",
+        "reason": "merged",
+        "cascade": cascade,
+    }, 0
 
 
 def pattern(regex: re.Pattern, label: str):
@@ -544,6 +743,13 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--dispatch-workflow", default="pr.yml", type=wf_name)
     pm.add_argument("--base-branch", default="main", type=branch)
     pm.add_argument("--require-merge-token", action="store_true")
+
+    gd = sub.add_parser("guard")
+    gd.add_argument("--repo", required=True, type=repo)
+    gd.add_argument("--base-branch", default="main", type=branch)
+    gd.add_argument("--dispatch-workflow", default="pr.yml", type=wf_name)
+    gd.add_argument("--run-url", default="")
+    gd.add_argument("--dispatch", action="store_true")
     return ap
 
 
@@ -561,6 +767,17 @@ def main(argv=None, api: Api | None = None) -> int:
             write_outputs(data)
             print(json.dumps(data, ensure_ascii=False))
             return 0
+        if a.cmd == "guard":
+            data, code = pr_guard(
+                api,
+                a.repo,
+                base_branch=a.base_branch,
+                dispatch_workflow=a.dispatch_workflow,
+                run_url=a.run_url,
+                dispatch=a.dispatch,
+            )
+            print(json.dumps(data, ensure_ascii=False))
+            return code
         merge_token = os.environ.get("MERGE_GH_TOKEN", "")
         data, code = pr_merge(
             api,
