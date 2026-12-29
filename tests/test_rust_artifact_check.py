@@ -210,3 +210,42 @@ def test_allow_path_and_cli_exit_codes(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["ok"] is True
 
     assert checker.main([str(tmp_path / "missing")]) == 2
+
+
+def test_elf64_shn_xindex_uses_sh_link_not_sh_info(tmp_path):
+    """e_shstrndx == 0xFFFF 일 때 섹션 0 의 sh_link(6)로 .shstrtab 을 읽는지 검증."""
+    header_size = 64
+    shstr = b"\x00.text\x00.debug_info\x00.shstrtab\x00"
+    payload = b"ok\x00"
+    shstr_off = header_size + len(payload)
+    sh_off = shstr_off + len(shstr)
+
+    # sh_link=3(.shstrtab), sh_info=99(잘못된 인덱스)
+    sec0 = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 3, 99, 0, 0)
+    sec1 = struct.pack("<IIQQQQIIQQ", 1, 1, 0, 0, header_size, len(payload), 0, 0, 1, 0)
+    sec2 = struct.pack("<IIQQQQIIQQ", 7, 1, 0, 0, 0, 0, 0, 0, 1, 0)
+    sec3 = struct.pack("<IIQQQQIIQQ", 19, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,
+        62,
+        1,
+        0,
+        0,
+        sh_off,
+        0,
+        header_size,
+        0,
+        0,
+        64,
+        4,
+        0xFFFF,
+    )
+    elf_path = tmp_path / "xindex-debug"
+    elf_path.write_bytes(ehdr + payload + shstr + sec0 + sec1 + sec2 + sec3)
+
+    res = checker.check_binary(elf_path, expect_arch="x86_64", expect_format="elf")
+    assert res["ok"] is False
+    assert any(err["check"] == "debug" and ".debug_info" in str(err["message"]) for err in res["errors"])
