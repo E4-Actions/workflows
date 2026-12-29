@@ -140,3 +140,145 @@ def test_cli_writes_single_line_output(repo, tmp_path):
 
 def test_missing_repo_is_usage_error(tmp_path):
     assert app_config.main(["--repo", str(tmp_path / "none")]) == 2
+
+
+# ---- Rust 설정 ----
+
+
+@pytest.fixture
+def rust_repo(tmp_path):
+    """Rust 프로그램 저장소(pyproject.toml 없음)."""
+    for rel in (".github/config/.keep", "scripts/hook.sh"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("echo ok\n", encoding="utf-8")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "my-bin"\nversion = "0.1.0"\n', encoding="utf-8")
+    return tmp_path
+
+
+def test_rust_minimal_config(rust_repo, capsys):
+    rc, config, err = run(rust_repo, capsys, build='lang = "rust"\nbinary = "my-bin"\n')
+    assert rc == 0, err
+    assert config["lang"] == "rust"
+    assert config["dist_name"] == "my-bin"
+    assert config["binary"] == "my-bin"
+    assert config["package"] == ""
+    assert config["features"] == ""
+    assert config["test_features"] == ""
+    assert config["target_arch"] == ["x86_64", "aarch64"]
+    assert config["linux_targets"] == ["x86_64-unknown-linux-gnu.2.28", "aarch64-unknown-linux-gnu.2.28"]
+    assert config["windows_target"] == "x86_64-pc-windows-msvc"
+    assert config["has_windows"] is True
+    assert config["linux_arm64"] is True
+    assert config["archive_tags"] == {
+        "bin-Linux": "linux-x86_64.tar.gz",
+        "bin-Linux-arm64": "linux-arm64.tar.gz",
+        "bin-Windows": "windows-x86_64.zip",
+    }
+    assert config["skip_args"] == []
+    assert config["extra_args"] == []
+
+
+def test_rust_full_config_and_feature_override(rust_repo, capsys):
+    rc, config, err = run(
+        rust_repo,
+        capsys,
+        build=(
+            'lang = "rust"\n'
+            'binary = "rtsp-recorder"\n'
+            'package = "rtsp-recorder-cli"\n'
+            'features = ["tls", "metrics"]\n'
+            'target_arch = ["x86_64"]\n'
+            'windows_runner = "windows-medium"\n'
+            'prepare = "scripts/hook.sh"\n'
+            'image = "ghcr.io/o/rtsp-recorder"\n'
+        ),
+        test=(
+            'skip_args = ["--skip", "live_cam"]\n'
+            'extra_args = ["--test-threads=1"]\n'
+            'features = ["tls"]\n'
+            'smoke = "scripts/hook.sh"\n'
+            'install_check = "scripts/hook.sh"\n'
+            'image_check = "scripts/hook.sh"\n'
+        ),
+        release=(
+            'assets = "scripts/hook.sh"\n'
+            'notes = "추가 안내"\n'
+            'public_repo = "o/rtsp-recorder-dist"\n'
+            'public_files = ["install.sh", "config.example.yaml"]\n'
+            'public_main_files = ["install.sh"]\n'
+            'public_check = "scripts/hook.sh"\n'
+        ),
+    )
+    assert rc == 0, err
+    assert config["package"] == "rtsp-recorder-cli"
+    assert config["features"] == "tls,metrics"
+    assert config["test_features"] == "tls"
+    assert config["linux_arm64"] is False
+    assert config["has_windows"] is True
+    assert config["target_arch"] == ["x86_64"]
+    assert config["image_platforms"] == "linux/amd64"
+    assert config["windows_runner"] == "windows-medium"
+    assert config["skip_args"] == ["--skip", "live_cam"]
+    assert config["extra_args"] == ["--test-threads=1"]
+    assert config["public_expect"] == (
+        "rtsp-recorder-*-linux-x86_64.tar.gz\n"
+        "rtsp-recorder-*-windows-x86_64.zip\n"
+        "install.sh\n"
+        "config.example.yaml"
+    )
+    assert config["public_check"] == "echo ok\n"
+
+
+def test_rust_empty_test_features_overrides_build_features(rust_repo, capsys):
+    rc, config, err = run(
+        rust_repo,
+        capsys,
+        build='lang = "rust"\nbinary = "app"\nfeatures = ["gpu"]\n',
+        test="features = []\n",
+    )
+    assert rc == 0, err
+    assert config["features"] == "gpu"
+    assert config["test_features"] == ""
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"build": 'lang = "rust"\n'}, ["`binary`"]),
+        ({"build": 'lang = "rust"\nbinary = "bad/name"\n'}, ["`binary`"]),
+        ({"build": 'lang = "rust"\nbinary = "app"\npackages = ["py"]\n'}, ["`packages`"]),
+        ({"build": 'lang = "rust"\nbinary = "app"\ntarget_arch = ["aarch64"]\n'}, ["x86_64"]),
+        ({"build": 'lang = "rust"\nbinary = "app"\ntarget_arch = ["riscv64"]\n'}, ["riscv64"]),
+        (
+            {"build": 'lang = "rust"\nbinary = "app"\nplatforms = ["linux-x86_64"]\ntarget_arch = ["x86_64", "aarch64"]\n'},
+            ["불일치"],
+        ),
+        ({"build": 'lang = "rust"\nbinary = "app"\nplatforms = ["windows"]\n'}, ["linux-x86_64"]),
+        ({"build": 'lang = "java"\nbinary = "app"\n'}, ["`lang`"]),
+        ({"build": 'lang = "rust"\nbinary = "app"\n', "test": 'skip_args = [""]\n'}, ["`skip_args`"]),
+        ({"build": 'lang = "rust"\nbinary = "app"\n', "test": 'image_check = "scripts/hook.sh"\n'}, ["`image`"]),
+        ({"build": 'packages = ["a"]\nbinary = "app"\n'}, ["`binary`"]),
+    ],
+)
+def test_rust_bad_settings_reported(rust_repo, capsys, files, expected):
+    rc, _, err = run(rust_repo, capsys, **files)
+    assert rc == 1
+    for text in expected:
+        assert text in err
+
+
+def test_rust_linux_only_platforms(rust_repo, capsys):
+    rc, config, err = run(
+        rust_repo,
+        capsys,
+        build='lang = "rust"\nbinary = "svc"\nplatforms = ["linux-x86_64", "linux-arm64"]\n',
+    )
+    assert rc == 0, err
+    assert config["has_windows"] is False
+    assert config["linux_arm64"] is True
+    assert config["windows_target"] == ""
+    assert config["archive_tags"] == {
+        "bin-Linux": "linux-x86_64.tar.gz",
+        "bin-Linux-arm64": "linux-arm64.tar.gz",
+    }

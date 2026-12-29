@@ -1,0 +1,426 @@
+# Rust PR 검사와 자동 병합(CI). 프로그램 저장소에는 pull_request·workflow_dispatch 시작 조건·권한·secret 만 적은 짧은 호출 파일을 둔다.
+#  - pr_number 지정 실행(PR 이벤트·재검사 dispatch): prepare → plan → check → merge(App 토큰으로 squash 병합)
+#  - pr_number 미지정 실행(작업 브랜치 수동 실행): plan → check 검사만(워크플로 변경 PR 등)
+# 토큰 나눔
+#  - PR 코드는 check job 에서만 돈다. 이 job 의 GITHUB_TOKEN 은 contents: read 이고 PR 코드를 돌리는 단계에는 어떤 토큰도 넘기지 않는다
+#  - 비공개 의존 토큰(git_credentials 또는 private_git_deps 읽기 전용 App 토큰)은 PR 코드보다 먼저 도는 "비공개 의존 받기" 단계에만 있다
+#  - 병합용 App 토큰은 PR 코드를 받지 않는 merge job 에서만 발급한다
+# 호출 job 의 권한: contents: read, pull-requests: write, issues: write, statuses: write, actions: write
+name: rust-ci
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: 검사·자동 병합할 PR 번호(빈 값이면 작업 브랜치 검사만 실행)
+        type: string
+        default: ''
+      attempt:
+        description: 기본 브랜치 변경·mergeable 미정으로 재검사할 때의 시도 횟수
+        type: string
+        default: '0'
+      dispatch_workflow:
+        description: 재검사 시 workflow_dispatch 로 다시 부를 호출 저장소의 워크플로 파일 이름
+        type: string
+        default: pr.yml
+      private_git_deps:
+        description: 같은 조직의 비공개 git 의존 저장소 이름(쉼표 구분, 예 e4-common). dist_app 시크릿으로 읽기 전용 단기 토큰 발급
+        type: string
+        default: ''
+      cargo_build_jobs:
+        description: 동시 컴파일 작업 수(빈 값이면 Cargo 기본값)
+        type: string
+        default: ''
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트·액션을 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v2
+    secrets:
+      dist_app_id:
+        description: 병합(및 private_git_deps 읽기)에 쓰는 GitHub App 의 App ID. PR 자동 병합에 필수
+        required: false
+      dist_app_private_key:
+        description: 그 GitHub App 의 개인 키(PEM 전문). PR 자동 병합에 필수
+        required: false
+      git_credentials:
+        description: 비공개 git 의존을 읽을 토큰. 줄마다 `<소유자/저장소>=<토큰>`
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # PR 메타데이터·제목 규칙 검사 및 기준 브랜치 SHA 고정(PR 이벤트·재검사 dispatch 일 때만)
+  prepare:
+    if: ${{ inputs.pr_number != '' }}
+    runs-on: ${{ vars.RUNNER_LIGHT }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.prep.outputs.pr_number }}
+      base_sha: ${{ steps.prep.outputs.base_sha }}
+      head_sha: ${{ steps.prep.outputs.head_sha }}
+      draft: ${{ steps.prep.outputs.draft }}
+      auto_merge: ${{ steps.prep.outputs.auto_merge }}
+      run_ci: ${{ steps.prep.outputs.run_ci }}
+    steps:
+      - name: 병합용 App secret 확인
+        env:
+          HAS_APP: ${{ secrets.dist_app_id != '' && secrets.dist_app_private_key != '' }}
+        run: |
+          [ "$HAS_APP" = true ] && exit 0
+          echo "::error title=rust-ci::자동 병합에는 secret dist_app_id·dist_app_private_key 가 모두 필요함(기본 토큰으로 병합하면 릴리스 워크플로가 시작되지 않아 대신 쓰지 않음)" >&2
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - id: prep
+        uses: ./.workflows/actions/pr-prepare
+        with:
+          token: ${{ github.token }}
+          pr_number: ${{ inputs.pr_number }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}
+
+  # 합친 상태의 설정을 읽고 러너를 고름. PR 파일은 읽기만 하고 실행하지 않음
+  plan:
+    needs: prepare
+    if: ${{ !cancelled() && (needs.prepare.result == 'skipped' || needs.prepare.outputs.run_ci == 'true') }}
+    runs-on: ${{ vars.RUNNER_LIGHT }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.merge.outputs.base_sha }}
+      head_sha: ${{ steps.merge.outputs.head_sha }}
+      config: ${{ steps.config.outputs.config }}
+      runner_linux: ${{ fromJSON(steps.runner.outputs.map || '{}').linux }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha || github.event.repository.default_branch }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 최신 기본 브랜치와 합치기
+        id: merge
+        env:
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha || github.sha }}
+        run: bash .workflows/scripts/merge_head.sh app "$HEAD_SHA"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 설정 검사
+        id: config
+        run: |
+          set -eu
+          cfg=$(python3 -I .workflows/scripts/app_config.py --repo app)
+          lang=$(printf '%s' "$cfg" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("lang", "python"))')
+          if [ "$lang" != "rust" ]; then
+            echo "::error title=rust-ci::build.toml 의 lang 이 rust 가 아님(실제: $lang)" >&2
+            exit 1
+          fi
+          echo "config=$cfg" >> "$GITHUB_OUTPUT"
+
+      - id: runner
+        uses: ./.workflows/actions/pick-runner
+        with:
+          status_url: ${{ vars.ARC_STATUS_URL }}
+
+  # PR 코드를 실행하는 유일한 job. 출력값 미사용(성공·실패만 판정)
+  check:
+    needs: [prepare, plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 최신 기본 브랜치와 합치기
+        working-directory: .
+        env:
+          HEAD_SHA: ${{ needs.plan.outputs.head_sha }}
+        run: bash .workflows/scripts/merge_head.sh app "$HEAD_SHA"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 비공개 git 의존 App 시크릿 확인
+        id: dep-app
+        if: ${{ inputs.private_git_deps != '' }}
+        env:
+          HAS_APP: ${{ secrets.dist_app_id != '' && secrets.dist_app_private_key != '' }}
+        run: echo "enabled=$HAS_APP" >> "$GITHUB_OUTPUT"
+
+      - name: 비공개 git 의존 읽기 전용 토큰 발급
+        id: dep-token
+        if: ${{ steps.dep-app.outputs.enabled == 'true' }}
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.private_git_deps }}
+          permission-contents: read
+
+      # 토큰이 있는 유일한 단계. PR 파일을 읽지 않고 공용 스크립트와 git 만 실행
+      - name: 비공개 의존 받기
+        working-directory: .
+        env:
+          GIT_CREDENTIALS: ${{ secrets.git_credentials }}
+          APP_DEP_TOKEN: ${{ steps.dep-token.outputs.token }}
+          PRIVATE_GIT_DEPS: ${{ inputs.private_git_deps }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          creds="$GIT_CREDENTIALS"
+          if [ -n "$APP_DEP_TOKEN" ] && [ -n "$PRIVATE_GIT_DEPS" ]; then
+            IFS=',' read -ra deps <<< "$PRIVATE_GIT_DEPS"
+            for raw in "${deps[@]}"; do
+              dep="$(printf '%s' "$raw" | tr -d '[:space:]')"
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                */*) entry="$dep=$APP_DEP_TOKEN" ;;
+                *) entry="$REPO_OWNER/$dep=$APP_DEP_TOKEN" ;;
+              esac
+              creds="${creds}"$'\n'"${entry}"
+            done
+          fi
+          GIT_CREDENTIALS="$creds" python3 -I .workflows/scripts/git_mirror.py --dest "$RUNNER_TEMP/git-mirrors"
+
+      - name: Rust 툴체인 준비
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: C 컴파일러 준비(없으면 설치)
+        run: |
+          command -v cc > /dev/null && exit 0
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc libc6-dev
+
+      # git 의존은 토큰 없이 로컬 bare 미러에서만 읽음
+      - name: 의존성 받기
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/git-mirrors/gitconfig
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -eu
+          if [ -f Cargo.lock ]; then
+            cargo fetch --locked
+          else
+            cargo fetch
+          fi
+          rm -rf "$RUNNER_TEMP/git-mirrors"
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        env:
+          PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
+          FEATURES: ${{ fromJSON(needs.plan.outputs.config).features }}
+          JOBS: ${{ inputs.cargo_build_jobs }}
+        run: |
+          set -eu
+          args=()
+          if [ -n "$PKG" ]; then
+            args+=(-p "$PKG")
+          else
+            args+=(--workspace)
+          fi
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+          if [ -n "$JOBS" ]; then
+            export CARGO_BUILD_JOBS="$JOBS"
+          fi
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+
+      - name: cargo test
+        env:
+          CONFIG: ${{ needs.plan.outputs.config }}
+          JOBS: ${{ inputs.cargo_build_jobs }}
+        run: |
+          set -eu
+          if [ -n "$JOBS" ]; then
+            export CARGO_BUILD_JOBS="$JOBS"
+          fi
+          args=()
+          while IFS= read -r -d '' item; do
+            args+=("$item")
+          done < <(python3 -I - <<'PY'
+          import json
+          import os
+          import sys
+
+          cfg = json.loads(os.environ["CONFIG"])
+          cmd = []
+          pkg = cfg.get("package", "")
+          if pkg:
+              cmd += ["-p", pkg]
+          else:
+              cmd.append("--workspace")
+          feats = cfg.get("test_features", "")
+          if feats:
+              cmd += ["--features", feats]
+          cmd += cfg.get("extra_args", [])
+          skip = cfg.get("skip_args", [])
+          if skip:
+              cmd.append("--")
+              cmd += skip
+          sys.stdout.buffer.write(b"".join(s.encode("utf-8") + b"\x00" for s in cmd))
+          PY
+          )
+          cargo test "${args[@]}"
+
+      - name: cargo build --release
+        env:
+          PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+          FEATURES: ${{ fromJSON(needs.plan.outputs.config).features }}
+          JOBS: ${{ inputs.cargo_build_jobs }}
+        run: |
+          set -eu
+          if [ -n "$JOBS" ]; then
+            export CARGO_BUILD_JOBS="$JOBS"
+          fi
+          args=(--release)
+          if [ -f Cargo.lock ]; then
+            args+=(--locked)
+          fi
+          if [ -n "$PKG" ]; then
+            args+=(-p "$PKG")
+          fi
+          if [ -n "$BIN" ]; then
+            args+=(--bin "$BIN")
+          fi
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo build "${args[@]}"
+
+  # 상태·댓글을 남기고 App 토큰으로 직렬 squash 병합. PR 코드를 받지 않고 공용 액션만 실행
+  merge:
+    needs: [prepare, plan, check]
+    if: >-
+      ${{ always()
+      && inputs.pr_number != ''
+      && (needs.prepare.result != 'success'
+          || (needs.prepare.outputs.run_ci == 'true'
+              && (needs.plan.result != 'success' || needs.check.result != 'success' || needs.prepare.outputs.auto_merge == 'true'))) }}
+    runs-on: ${{ vars.RUNNER_LIGHT }}
+    timeout-minutes: 5
+    concurrency:
+      group: merge-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 병합용 App 토큰 발급
+        id: app-token
+        if: ${{ needs.prepare.result == 'success' && needs.plan.result == 'success' && needs.check.result == 'success' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          permission-contents: write
+
+      - name: 결과 판정
+        id: gate
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          RUN_CI: ${{ needs.prepare.outputs.run_ci }}
+        run: |
+          set -eu
+          if [ "$PREPARE_RESULT" != "success" ]; then
+            gate_result="$PREPARE_RESULT"
+          elif [ "$RUN_CI" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$PLAN_RESULT" != "success" ]; then
+            gate_result="$PLAN_RESULT"
+          else
+            gate_result="$CHECK_RESULT"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "result=$gate_result" >> "$GITHUB_OUTPUT"
+
+      - name: 결과 기록·병합
+        if: ${{ steps.gate.outputs.skip != 'true' }}
+        uses: ./.workflows/actions/pr-merge
+        with:
+          token: ${{ github.token }}
+          merge_token: ${{ steps.app-token.outputs.token }}
+          require_merge_token: 'true'
+          pr_number: ${{ needs.prepare.outputs.pr_number || inputs.pr_number }}
+          head_sha: ${{ needs.plan.outputs.head_sha || needs.prepare.outputs.head_sha }}
+          base_sha: ${{ needs.plan.outputs.base_sha || needs.prepare.outputs.base_sha }}
+          gate_result: ${{ steps.gate.outputs.result }}
+          attempt: ${{ inputs.attempt }}
+          dispatch_workflow: ${{ inputs.dispatch_workflow }}
+          base_branch: ${{ github.event.repository.default_branch || 'main' }}
