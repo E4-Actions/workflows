@@ -72,6 +72,7 @@ jobs:
       runner_linux: ${{ fromJSON(steps.pick.outputs.map || '{}').linux }}
       runner_windows: ${{ fromJSON(steps.pick.outputs.map || '{}')[fromJSON(steps.config.outputs.config || '{}').windows_runner] }}
       image_platforms_json: ${{ steps.plat.outputs.image_platforms_json }}
+      dist_smoke_os_json: ${{ steps.smoke-os.outputs.dist_smoke_os_json }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -150,6 +151,17 @@ jobs:
             echo 'image_platforms_json=["linux/amd64","linux/arm64"]' >> "$GITHUB_OUTPUT"
           else
             echo 'image_platforms_json=["linux/amd64"]' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: dist-smoke OS 목록 결정
+        id: smoke-os
+        env:
+          HAS_WIN: ${{ fromJSON(steps.config.outputs.config).has_windows }}
+        run: |
+          if [ "$HAS_WIN" = true ]; then
+            echo 'dist_smoke_os_json=["linux","windows"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'dist_smoke_os_json=["linux"]' >> "$GITHUB_OUTPUT"
           fi
 
       - name: 배포 저장소 입력 검증
@@ -267,11 +279,6 @@ jobs:
           fi
           GIT_CREDENTIALS="$creds" python3 -I .workflows/scripts/git_mirror.py --dest "$RUNNER_TEMP/git-mirrors"
 
-      - name: Cargo 판 동기화
-        env:
-          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
-        run: python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
-
       - name: Rust 툴체인 준비(Linux)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -309,6 +316,16 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/git-mirrors"
 
+      - name: Cargo 판 동기화
+        env:
+          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
+        run: |
+          set -eu
+          python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
+          if [ -f Cargo.lock ]; then
+            cargo update --workspace --offline
+          fi
+
       - name: Linux 바이너리 빌드(cargo-zigbuild)
         env:
           PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
@@ -324,15 +341,17 @@ jobs:
           sep=$(printf '\x1f')
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
           rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
-          flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/src${sep}--remap-path-prefix=${HOME}=/h${sep}--remap-path-prefix=${cargo_home}=/cargo${sep}--remap-path-prefix=${rustup_home}=/rustup"
+          # rustc 는 마지막 매칭 규칙을 우선 적용하므로 넓은 경로($HOME)를 앞에 두고 $GITHUB_WORKSPACE 를 뒤에 둠
+          flags="--remap-path-prefix=${HOME}=/h${sep}--remap-path-prefix=${cargo_home}=/cargo${sep}--remap-path-prefix=${rustup_home}=/rustup"
           if [ -n "${RUNNER_TEMP:-}" ]; then
             flags="${flags}${sep}--remap-path-prefix=${RUNNER_TEMP}=/tmp"
           fi
+          flags="${flags}${sep}--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
           export CARGO_ENCODED_RUSTFLAGS="$flags"
 
           base_args=(--release --bin "$BIN")
           if [ -f Cargo.lock ]; then
-            base_args+=(--locked)
+            base_args+=(--locked --offline)
           fi
           if [ -n "$PKG" ]; then
             base_args+=(-p "$PKG")
@@ -453,11 +472,6 @@ jobs:
           fi
           GIT_CREDENTIALS="$creds" python3 -I .workflows/scripts/git_mirror.py --dest "$RUNNER_TEMP/git-mirrors"
 
-      - name: Cargo 판 동기화
-        env:
-          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
-        run: python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
-
       - name: Rust 툴체인 준비(Windows)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -476,6 +490,16 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/git-mirrors"
 
+      - name: Cargo 판 동기화
+        env:
+          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
+        run: |
+          set -eu
+          python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
+          if [ -f Cargo.lock ]; then
+            cargo update --workspace --offline
+          fi
+
       - name: Windows 바이너리 빌드
         env:
           PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
@@ -492,18 +516,18 @@ jobs:
           import sys
 
           pairs = [
-              (os.environ.get("GITHUB_WORKSPACE", ""), "/src"),
               (os.environ.get("USERPROFILE", os.environ.get("HOME", "")), "/u"),
               (os.environ.get("CARGO_HOME", ""), "/cargo"),
               (os.environ.get("RUSTUP_HOME", ""), "/rustup"),
               (os.environ.get("RUNNER_TEMP", ""), "/tmp"),
+              (os.environ.get("GITHUB_WORKSPACE", ""), "/src"),
           ]
           user_profile = os.environ.get("USERPROFILE", "")
           if user_profile:
               if not os.environ.get("CARGO_HOME"):
-                  pairs.append((os.path.join(user_profile, ".cargo"), "/cargo"))
+                  pairs.insert(1, (os.path.join(user_profile, ".cargo"), "/cargo"))
               if not os.environ.get("RUSTUP_HOME"):
-                  pairs.append((os.path.join(user_profile, ".rustup"), "/rustup"))
+                  pairs.insert(2, (os.path.join(user_profile, ".rustup"), "/rustup"))
           seen = set()
           items = []
           for raw, target in pairs:
@@ -521,7 +545,7 @@ jobs:
 
           args=(--release --target x86_64-pc-windows-msvc --bin "$BIN")
           if [ -f Cargo.lock ]; then
-            args+=(--locked)
+            args+=(--locked --offline)
           fi
           if [ -n "$PKG" ]; then
             args+=(-p "$PKG")
@@ -1303,17 +1327,13 @@ jobs:
     name: dist-smoke (${{ matrix.os }})
     needs: [plan, dist-publish]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.dist-publish.result == 'success' && needs.plan.outputs.channel == 'release' && fromJSON(needs.plan.outputs.config).public_repo != '' && fromJSON(needs.plan.outputs.config).public_check != '' }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.os == 'windows' && needs.plan.outputs.runner_windows || needs.plan.outputs.runner_linux }}
     timeout-minutes: 10
     permissions: {}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            runner: ${{ needs.plan.outputs.runner_linux }}
-          - os: windows
-            runner: ${{ needs.plan.outputs.runner_windows }}
+        os: ${{ fromJSON(needs.plan.outputs.dist_smoke_os_json) }}
     steps:
       - name: 시험 명령
         shell: bash

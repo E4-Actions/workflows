@@ -128,3 +128,28 @@ def test_release_and_dev_use_different_concurrency_groups():
     group = re.search(r"^  group: (.*)$", TEXT, flags=re.MULTILINE).group(1)
     assert "format('cut-{0}', github.ref)" in group and "github.run_id" in group
     assert "cancel-in-progress: false" in TEXT
+
+
+def test_cargo_lock_fetched_before_version_sync_and_updated_offline():
+    for job_name in ("build-linux", "build-windows"):
+        job = graph.code(JOBS[job_name])
+        fetch_pos = job.index("cargo fetch --locked")
+        sync_pos = job.index("rust_version.py sync")
+        update_pos = job.index("cargo update --workspace --offline")
+        assert fetch_pos < sync_pos < update_pos, job_name
+        assert "--locked --offline" in job, job_name
+
+
+def test_remap_path_prefix_prefers_workspace_over_home():
+    linux_job = graph.code(JOBS["build-linux"])
+    assert linux_job.index("${HOME}=/h") < linux_job.index("${GITHUB_WORKSPACE}=/src")
+    win_job = graph.code(JOBS["build-windows"])
+    assert win_job.index('"USERPROFILE"') < win_job.index('"GITHUB_WORKSPACE"')
+
+
+def test_dist_smoke_respects_has_windows():
+    plan_job = graph.code(JOBS["plan"])
+    smoke_job = graph.code(JOBS["dist-smoke"])
+    assert "dist_smoke_os_json" in plan_job
+    assert 'dist_smoke_os_json=["linux"]' in plan_job
+    assert "matrix:\n        os: ${{ fromJSON(needs.plan.outputs.dist_smoke_os_json) }}" in smoke_job

@@ -130,12 +130,12 @@ def inspect_elf(
         _add(errors, "format", "ELF 섹션 테이블 범위 초과")
         return arch
 
-    # 확장 섹션 번호(SHN_XINDEX) 지원
+    # 확장 섹션 번호(SHN_XINDEX): ELF 명세상 실제 문자열 테이블 인덱스는 섹션 0 의 sh_link(인덱스 6)
     sections = [
         struct.unpack_from(sh_fmt, data, e_shoff + i * e_shentsize)
         for i in range(e_shnum)
     ]
-    shstr_index = sections[0][7] if e_shstrndx == 0xFFFF else e_shstrndx
+    shstr_index = sections[0][6] if e_shstrndx == 0xFFFF else e_shstrndx
     if shstr_index >= len(sections):
         _add(warnings, "format", f"ELF 섹션 문자열 테이블 인덱스 오류: {shstr_index}")
         shstr = b""
