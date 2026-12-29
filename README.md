@@ -27,6 +27,8 @@
 | `actions/pr-merge/` | composite action(`scripts/pr_ops.py`). CI 결과에 따라 `merge-queue` 상태 기록·수동 병합 안내·충돌 알림·재검사 `workflow_dispatch`·squash 병합(선택적 App 토큰)을 수행 |
 | `.github/workflows/python-release.yml` | 개발판·정식판 릴리스·wheel/이미지 빌드·검증·배포·정리의 전체 순서(CD). 프로그램 저장소는 짧은 호출 파일과 설정 파일 세 개만 둔다 |
 | `.github/workflows/python-ci.yml` | PR 직접 진입 검사와 자동 병합(CI v2: `prepare` → `plan` → `check` → `merge`). `pr_number` 미지정 수동 실행 시 검사만 |
+| `.github/workflows/rust-ci.yml` | Rust 앱 PR 검사·자동 병합(`fmt`·`clippy`·`test`·`build --release`, `git_mirror` 비공개 의존 미러링, `automerge` 직렬 병합) |
+| `.github/workflows/rust-release.yml` | Rust 앱 개발판·정식판 릴리스(`cargo-zigbuild` Linux x86_64/arm64, Windows MSVC, 심볼·경로 누출 차단 게이트, smoke, 멀티아키텍처 이미지 `bins`, `dist_repo`) |
 | `.github/workflows/prune-dev.yml` | 개발판 Release·태그·이미지 판을 최근 `keep` 개만 남기고 정리 |
 | `.github/workflows/pr-title.yml` | PR 제목 Conventional Commits 검사(`E4-Unreal/workflows-unreal` 등 별도 호출용) |
 | `.github/workflows/ci.yml` | 이 저장소의 자체 CI |
@@ -45,6 +47,9 @@
 | `scripts/arm64_test.sh` | `python-release` 의 `test-arm64` 잡이 `docker run --platform linux/arm64` 안에서 도는 설치본 시험(설치·확장 모듈 확인·pytest·smoke·훅) |
 | `scripts/prune_plan.py` | 지울 개발판 목록 계산(삭제 가드) |
 | `scripts/artifact_check.py` | 컴파일 배포 산출물(설치본 폴더·wheel 폴더) 검사 CLI |
+| `scripts/rust_version.py` | `actions/version` 판 표기를 Cargo SemVer(`X.Y.Z-dev.N+g<sha>`·`X.Y.Z`)로 변환하고 `Cargo.toml` 판을 원자적으로 동기화 |
+| `scripts/rust_artifact_check.py` | Rust 바이너리(ELF·PE) 보안·역공학 방어 검사(`.symtab`·`.debug_*`·COFF 심볼·CodeView/PDB·로컬 빌드 경로·`--forbid`) |
+| `scripts/rust_reuse_check.py` | Rust 정식판 승격 시 동일 커밋 개발판 아카이브 SHA256·이미지 라벨 검증 및 바이너리 추출 |
 | `scripts/publish_dist.py` | 정식판 Release 를 공개 배포 저장소로 복사(`publish`, `staging` 브랜치 파일 포함)·latest 표시와 main 승격(`mark-latest`) |
 | `scripts/create_dist_repo.py` | 공개 배포 저장소 `<이름>-dist` 생성 |
 | `templates/dist/` | 배포 저장소 첫 커밋용 README·LICENSE 템플릿 |
@@ -647,6 +652,87 @@ HEAD 가 이미 정식 태그면 오류. 호출 쪽은 이 출력을 `python-whe
 ## pr-title
 
 입력 `title`(기본: 호출 쪽 PR 제목), `runner`(필수, GitHub 러너 기본값 없음). 출력 없음. 제목이 Conventional Commits 가 아니거나 100자를 넘으면 실패한다.
+
+## rust-ci
+
+Rust 저장소의 PR 검사와 자동 병합(`prepare` → `plan` → `check` → `merge`). `pr_number` 를 비워 수동 실행하면 검사만(`plan` → `check`) 돈다.
+`python-ci` 와 같은 보안 경계로, PR 코드는 `contents: read` 권한의 `check` 잡에서만 돌고 병합용 App 토큰은 `merge` 잡에서만 발급한다.
+
+검사: `cargo fetch --locked` → `cargo fmt --all -- --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test`(`test.toml` 의 `skip_args`·`extra_args`·`features` 적용) → `cargo build --release`.
+
+| 입력 | 기본 | 뜻 |
+|---|---|---|
+| `pr_number` | `''` | 검사·자동 병합할 PR 번호(빈 값이면 작업 브랜치 검사만 실행) |
+| `attempt` | `'0'` | 재검사 시도 횟수 |
+| `dispatch_workflow` | `pr.yml` | 재검사 시 `workflow_dispatch` 로 부를 호출 저장소 워크플로 파일 이름 |
+| `private_git_deps` | `''` | 같은 조직의 비공개 git 의존 저장소 이름(쉼표 구분, 예 `e4-common`). `dist_app` 시크릿으로 읽기 전용 단기 토큰을 발급해 `git_mirror.py` 로 미러링 |
+| `cargo_build_jobs` | `''` | 동시 컴파일 작업 수(`CARGO_BUILD_JOBS`, 빈 값이면 Cargo 기본값) |
+| `workflows_ref` | `v2` | 보조 스크립트·액션을 받을 ref(호출 쪽 `@` 값과 같게) |
+
+| secret | 뜻 |
+|---|---|
+| `dist_app_id`·`dist_app_private_key` | 병합용(및 `private_git_deps` 읽기용) GitHub App. PR 자동 병합에 필수 |
+| `git_credentials` | 비공개 git 의존 읽기 토큰(선택, `<소유자/저장소>=<토큰>` 줄 목록) |
+
+호출 잡 권한: `contents: read`, `pull-requests: write`, `issues: write`, `statuses: write`, `actions: write`.
+
+## rust-release
+
+Rust 앱의 개발판·정식판 릴리스(CD). 호출 저장소에는 짧은 호출 파일과 `.github/config/{build,test,release}.toml`(`lang = "rust"`)만 둔다.
+
+- 기본 브랜치 push: 개발판 Release(`vX.Y.Z.devN-g<sha7>`)·이미지(`<label>`, `edge`)·개발판 정리.
+- 수동 실행(`dry_run=false`, 기본 브랜치): 동일 커밋의 개발판 아카이브·이미지를 확인해 재빌드 없이 승격(`rust_reuse_check.py`). 개발판이 없으면 즉시 실패(`force_full_build=true` 또는 태그 push 로 전체 빌드).
+- Cargo 판 주입: `rust_version.py` 가 dev(`X.Y.Z.devN-g<sha7>`) → `X.Y.Z-dev.N+g<sha7>`, release(`vX.Y.Z`) → `X.Y.Z` 로 바꿔 `Cargo.toml` 의 `[workspace.package]` 또는 `[package]` 절 `version` 을 빌드 전에 동기화한다. 승격 시에는 검증된 개발판 바이너리·이미지 digest 를 그대로 재사용해 재빌드하지 않는다(정확한 `X.Y.Z` 바이너리 문자열이 필요하면 `force_full_build=true` 또는 태그 push 사용).
+- Linux 빌드: `cargo-zigbuild` 로 `x86_64-unknown-linux-gnu.2.28`·`aarch64-unknown-linux-gnu.2.28` 빌드.
+- Windows 빌드: `windows_runner` 러너에서 `x86_64-pc-windows-msvc` 빌드.
+- 보안·역공학 방어 게이트: `CARGO_PROFILE_RELEASE_STRIP=symbols`·`LTO=thin`·`CODEGEN_UNITS=1`·`PANIC=abort`·`DEBUG=0`·`--remap-path-prefix` 강제 뒤 `scripts/rust_artifact_check.py` 로 디버그 섹션(`.debug_*`·`.zdebug_*`·CodeView/PDB)·정적 심볼(`.symtab`·COFF 심볼)·로컬 빌드 경로(`/home/`·`C:\Users\`·`_work`) 잔존을 검사한다.
+- 아카이브·첨부: `<binary>-<tag>-linux-x86_64.tar.gz`, `<binary>-<tag>-linux-arm64.tar.gz`, `<binary>-<tag>-windows-x86_64.zip` + `assets` 훅 출력 파일 + `SHA256SUMS`.
+- 멀티아키텍처 이미지(`build.toml` 에 `image` 있을 때): 미리 빌드한 `amd64`·`arm64` 바이너리를 BuildKit named context `bins`(`amd64/<binary>`, `arm64/<binary>`)로 넘기고 비 root(`UID 10001`) 및 `image_check` 검증 뒤 `ghcr.io` 로 푸시한다.
+- 공개 배포(`release.toml` 에 `public_repo` 있을 때): `python-release` 와 같은 격리 구조(`dist-publish` → `dist-smoke` → `dist-latest`)로 복사한다.
+
+| 입력 | 기본 | 뜻 |
+|---|---|---|
+| `dry_run` | `true` | 수동 실행에서 `true` 면 판·설정만 확인하고 올리지 않음 |
+| `force_full_build` | `false` | `true` 면 `main` 수동 실행에서도 승격 대신 전체 빌드 |
+| `private_git_deps` | `''` | 같은 조직의 비공개 git 의존 저장소 이름(쉼표 구분) |
+| `cargo_build_jobs` | `''` | 동시 컴파일 작업 수(`CARGO_BUILD_JOBS`) |
+| `workflows_ref` | `v2` | 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게) |
+
+| secret | 뜻 |
+|---|---|
+| `dist_app_id`·`dist_app_private_key` | 공개 배포 저장소 쓰기(`public_repo`) 및 `private_git_deps` 읽기용 GitHub App |
+| `git_credentials` | 비공개 git 의존 읽기 토큰(선택) |
+
+호출 잡 권한: `contents: write`, `packages: write`, `actions: read`.
+
+### Rust 설정 파일(`.github/config/`, `lang = "rust"`)
+
+| 파일 | 항목 | 기본 | 뜻 |
+|---|---|---|---|
+| build | `lang` | `"python"` | Rust 는 `"rust"` 지정 필수(생략 시 기존 Python 동작 100% 유지) |
+| build | `binary` | 필수 | 빌드·아카이브에 쓸 실행 바이너리 이름(`Cargo.toml` `--bin`) |
+| build | `package` | 없음 | 워크스페이스 내 대상 패키지 이름(`-p <package>`) |
+| build | `features` | `[]` | 기본 빌드 Cargo features 목록 |
+| build | `target_arch` | `["x86_64", "aarch64"]` | Linux 타깃 CPU 목록(`x86_64` 필수, `aarch64` 선택). `platforms` 와 함께 적으면 일치해야 함 |
+| build | `platforms` | 셋 다 | `windows`·`linux-x86_64`(필수)·`linux-arm64` |
+| build | `windows_runner` | `windows` | Windows 러너 역할(`windows`·`windows-low`·`windows-medium`·`windows-large`·`windows-xlarge`) |
+| build | `prepare` | 없음 | `test-linux` 에서 `smoke` 전 실행할 bash 스크립트 |
+| build | `image` | 없음 | `ghcr.io/<소유자>/<이름>` |
+| test | `skip_args` | `[]` | `cargo test ... -- <skip_args>` 뒤에 붙일 인자 목록(예 `["--skip", "live_cam"]`) |
+| test | `extra_args` | `[]` | `cargo test <extra_args>` 앞에 붙일 추가 인자 목록(예 `["--test-threads=1"]`) |
+| test | `features` | `build.features` 상속 | `cargo test` 전용 features(빈 배열 `[]` 로 비활성화 가능) |
+| test | `smoke`·`install_check`·`image_check` | 없음 | bash 검증 훅(`BIN_PATH`·`BIN_DIR`·`ALL_BINS_DIR`·`RELEASE_TAG`) |
+| release | `assets`·`notes`·`offline_bundle`·`public_repo`·`public_files`·`public_main_files`·`public_check` | Python 과 동일 | 첨부 훅(`BINS_DIR`·`ASSET_DIR`·`RELEASE_TAG`·`TAG`·`CHANNEL`·`SHA`·`GH_TOKEN`) 및 공개 배포 설정 |
+
+**Dockerfile 의 `bins` 계약**: `build-contexts: bins=...` 는 `amd64/<binary>`·`arm64/<binary>` 구조를 가진다:
+
+```dockerfile
+FROM debian:bookworm-slim AS runtime
+ARG TARGETARCH
+ARG BINARY=my-app
+COPY --from=bins --chmod=0755 ${TARGETARCH}/${BINARY} /usr/local/bin/${BINARY}
+USER 10001:10001
+```
 
 ## 개발
 

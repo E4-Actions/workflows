@@ -1,0 +1,1370 @@
+# Rust 앱 개발판·정식판 릴리스(CD). 프로그램 저장소에는 시작 조건·권한·secret 만 적은 짧은 호출 파일과
+# 설정 파일(.github/config/build.toml·test.toml·release.toml, lang = "rust")만 둔다.
+#  - 기본 브랜치 push: 개발판 Release `vX.Y.Z.devN-g<sha7>` 및 이미지(설정 시), 오래된 개발판 정리
+#  - 수동 실행(dry_run=false, 기본 브랜치): 동일 커밋 개발판 아카이브·이미지 승격(재빌드 방지) 또는 force_full_build=true 전체 빌드
+#  - 수동 실행(dry_run=true): 다음 판과 설정만 확인
+#  - vX.Y.Z 태그 push 또는 release/* 수동 실행: 전체 빌드 정식판
+# Linux: cargo-zigbuild(x86_64/aarch64 gnu.2.28), Windows: x86_64-pc-windows-msvc
+# 보안·역공학 방어 게이트: strip=symbols·lto=thin·codegen-units=1·panic=abort·--remap-path-prefix·rust_artifact_check.py
+# 호출 job 의 권한: contents: write, packages: write, actions: read
+name: rust-release
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        description: 수동 실행에서 true 면 다음 판과 설정만 확인하고 아무것도 올리지 않음(push 시작 시 무시)
+        type: boolean
+        default: true
+      force_full_build:
+        description: true 면 main 수동 실행에서도 개발판 승격 대신 전체 빌드로 진행
+        type: boolean
+        default: false
+      private_git_deps:
+        description: 같은 조직의 비공개 git 의존 저장소 이름(쉼표 구분, 예 e4-common). dist_app 시크릿으로 읽기 전용 단기 토큰 발급
+        type: string
+        default: ''
+      cargo_build_jobs:
+        description: 동시 컴파일 작업 수(빈 값이면 Cargo 기본값)
+        type: string
+        default: ''
+      workflows_ref:
+        description: 이 저장소의 보조 스크립트를 받을 ref(호출 쪽 `@` 값과 같게)
+        type: string
+        default: v2
+    secrets:
+      dist_app_id:
+        description: 공개 배포 저장소 쓰기(및 private_git_deps 읽기)용 GitHub App 의 App ID
+        required: false
+      dist_app_private_key:
+        description: 그 GitHub App 의 개인 키(PEM 전문)
+        required: false
+      git_credentials:
+        description: 비공개 git 의존을 읽을 토큰. 줄마다 `<소유자/저장소>=<토큰>`
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: rust-release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && github.run_id || format('cut-{0}', github.ref)) || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ${{ vars.RUNNER_LIGHT }}
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      cargo_version: ${{ steps.cargo-ver.outputs.cargo_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      create_tag: ${{ steps.plan.outputs.create_tag }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      dev_label: ${{ steps.plan.outputs.dev_label }}
+      dev_cargo_version: ${{ steps.dev-cargo-ver.outputs.cargo_version }}
+      config: ${{ steps.config.outputs.config }}
+      runner_linux: ${{ fromJSON(steps.pick.outputs.map || '{}').linux }}
+      runner_windows: ${{ fromJSON(steps.pick.outputs.map || '{}')[fromJSON(steps.config.outputs.config || '{}').windows_runner] }}
+      image_platforms_json: ${{ steps.plat.outputs.image_platforms_json }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 설정 검사
+        id: config
+        run: |
+          set -eu
+          cfg=$(python3 -I .workflows/scripts/app_config.py --repo .)
+          lang=$(printf '%s' "$cfg" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("lang", "python"))')
+          if [ "$lang" != "rust" ]; then
+            echo "::error title=rust-release::build.toml 의 lang 이 rust 가 아님(실제: $lang)" >&2
+            exit 1
+          fi
+          echo "config=$cfg" >> "$GITHUB_OUTPUT"
+
+      - id: version
+        uses: ./.workflows/actions/version
+
+      - name: 할 일 결정
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SHA: ${{ github.sha }}
+          NEXT: ${{ steps.version.outputs.next }}
+          PYTHON: ${{ steps.version.outputs.python }}
+          LABEL: ${{ steps.version.outputs.label }}
+          IS_RELEASE: ${{ steps.version.outputs.is_release }}
+          FORCE_FULL_BUILD: ${{ inputs.force_full_build }}
+        run: python3 .workflows/scripts/release_plan.py --repo . --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Cargo SemVer 계산
+        id: cargo-ver
+        if: steps.plan.outputs.channel != ''
+        env:
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: python3 .workflows/scripts/rust_version.py semver --channel "$CHANNEL" --version "$VERSION" --label "$TAG" --github-output "$GITHUB_OUTPUT"
+
+      - name: 승격 기준 개발판 Cargo SemVer 계산
+        id: dev-cargo-ver
+        if: steps.plan.outputs.reuse == 'true'
+        env:
+          DEV_LABEL: ${{ steps.plan.outputs.dev_label }}
+        run: python3 .workflows/scripts/rust_version.py semver --channel dev --label "$DEV_LABEL" --github-output "$GITHUB_OUTPUT"
+
+      - id: pick
+        uses: ./.workflows/actions/pick-runner
+        with:
+          status_url: ${{ vars.ARC_STATUS_URL }}
+
+      - name: 이미지 플랫폼 목록 결정
+        id: plat
+        env:
+          ARM64: ${{ fromJSON(steps.config.outputs.config).linux_arm64 }}
+        run: |
+          if [ "$ARM64" = true ]; then
+            echo 'image_platforms_json=["linux/amd64","linux/arm64"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'image_platforms_json=["linux/amd64"]' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 배포 저장소 입력 검증
+        id: dist
+        if: steps.plan.outputs.channel == 'release' && fromJSON(steps.config.outputs.config).public_repo != ''
+        env:
+          DIST_REPO: ${{ fromJSON(steps.config.outputs.config).public_repo }}
+          DIST_EXPECT: ${{ fromJSON(steps.config.outputs.config).public_expect }}
+          DIST_SMOKE: ${{ fromJSON(steps.config.outputs.config).public_check }}
+          DIST_BRANCH_FILES: ${{ fromJSON(steps.config.outputs.config).public_main_files }}
+          APP_ID: ${{ secrets.dist_app_id }}
+          APP_KEY: ${{ secrets.dist_app_private_key }}
+        run: |
+          set -eu
+          fail() { echo "입력 오류: $1" >&2; exit 1; }
+          grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' <<< "$DIST_REPO" || fail "public_repo 는 owner/repo: $DIST_REPO"
+          [ -n "$APP_ID" ] || fail "public_repo 가 있으면 secret dist_app_id 가 필요함"
+          [ -n "$APP_KEY" ] || fail "public_repo 가 있으면 secret dist_app_private_key 가 필요함"
+          [ -n "$(printf '%s' "$DIST_EXPECT" | tr -d '[:space:]')" ] || fail "public_repo 가 있으면 public_expect 가 필요함"
+          if [ -n "$(printf '%s' "$DIST_BRANCH_FILES" | tr -d '[:space:]')" ] && [ -z "$(printf '%s' "$DIST_SMOKE" | tr -d '[:space:]')" ]; then
+            fail "public_main_files 가 있으면 public_check 가 필요함"
+          fi
+          { echo "owner=${DIST_REPO%%/*}"; echo "name=${DIST_REPO#*/}"; } >> "$GITHUB_OUTPUT"
+
+      - name: 배포 저장소 설치 토큰 발급(확인용)
+        id: dist-token
+        if: steps.plan.outputs.channel == 'release' && fromJSON(steps.config.outputs.config).public_repo != ''
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ steps.dist.outputs.owner }}
+          repositories: ${{ steps.dist.outputs.name }}
+          permission-contents: write
+
+      - name: gh 준비(배포 확인용)
+        if: steps.plan.outputs.channel == 'release' && fromJSON(steps.config.outputs.config).public_repo != ''
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - name: 배포 저장소 접근 확인
+        if: steps.plan.outputs.channel == 'release' && fromJSON(steps.config.outputs.config).public_repo != ''
+        env:
+          GH_TOKEN: ${{ steps.dist-token.outputs.token }}
+          DIST_REPO: ${{ fromJSON(steps.config.outputs.config).public_repo }}
+        run: gh api "repos/$DIST_REPO" --jq .full_name
+
+  build-linux:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' && needs.plan.outputs.reuse != 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 비공개 git 의존 App 시크릿 확인
+        id: dep-app
+        if: ${{ inputs.private_git_deps != '' }}
+        env:
+          HAS_APP: ${{ secrets.dist_app_id != '' && secrets.dist_app_private_key != '' }}
+        run: echo "enabled=$HAS_APP" >> "$GITHUB_OUTPUT"
+
+      - name: 비공개 git 의존 읽기 전용 토큰 발급
+        id: dep-token
+        if: ${{ steps.dep-app.outputs.enabled == 'true' }}
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.private_git_deps }}
+          permission-contents: read
+
+      - name: 비공개 의존 받기
+        env:
+          GIT_CREDENTIALS: ${{ secrets.git_credentials }}
+          APP_DEP_TOKEN: ${{ steps.dep-token.outputs.token }}
+          PRIVATE_GIT_DEPS: ${{ inputs.private_git_deps }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          creds="$GIT_CREDENTIALS"
+          if [ -n "$APP_DEP_TOKEN" ] && [ -n "$PRIVATE_GIT_DEPS" ]; then
+            IFS=',' read -ra deps <<< "$PRIVATE_GIT_DEPS"
+            for raw in "${deps[@]}"; do
+              dep="$(printf '%s' "$raw" | tr -d '[:space:]')"
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                */*) entry="$dep=$APP_DEP_TOKEN" ;;
+                *) entry="$REPO_OWNER/$dep=$APP_DEP_TOKEN" ;;
+              esac
+              creds="${creds}"$'\n'"${entry}"
+            done
+          fi
+          GIT_CREDENTIALS="$creds" python3 -I .workflows/scripts/git_mirror.py --dest "$RUNNER_TEMP/git-mirrors"
+
+      - name: Cargo 판 동기화
+        env:
+          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
+        run: python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
+
+      - name: Rust 툴체인 준비(Linux)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 && 'x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
+
+      - name: C 컴파일러 준비(없으면 설치)
+        run: |
+          command -v cc > /dev/null && exit 0
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc libc6-dev
+
+      - name: zig·cargo-zigbuild 준비(없으면 설치)
+        run: |
+          set -eu
+          if command -v zig >/dev/null && command -v cargo-zigbuild >/dev/null && cargo-zigbuild --version >/dev/null 2>&1; then
+            zig version
+            cargo-zigbuild --version
+            exit 0
+          fi
+          python3 -m venv "$RUNNER_TEMP/zig-venv"
+          "$RUNNER_TEMP/zig-venv/bin/pip" install --quiet ziglang cargo-zigbuild
+          echo "$RUNNER_TEMP/zig-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig-venv/bin/cargo-zigbuild" --version
+
+      - name: 의존성 받기
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/git-mirrors/gitconfig
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -eu
+          if [ -f Cargo.lock ]; then
+            cargo fetch --locked
+          else
+            cargo fetch
+          fi
+          rm -rf "$RUNNER_TEMP/git-mirrors"
+
+      - name: Linux 바이너리 빌드(cargo-zigbuild)
+        env:
+          PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+          FEATURES: ${{ fromJSON(needs.plan.outputs.config).features }}
+          ARM64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+          JOBS: ${{ inputs.cargo_build_jobs }}
+        run: |
+          set -eu
+          if [ -n "$JOBS" ]; then
+            export CARGO_BUILD_JOBS="$JOBS"
+          fi
+          sep=$(printf '\x1f')
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/src${sep}--remap-path-prefix=${HOME}=/h${sep}--remap-path-prefix=${cargo_home}=/cargo${sep}--remap-path-prefix=${rustup_home}=/rustup"
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            flags="${flags}${sep}--remap-path-prefix=${RUNNER_TEMP}=/tmp"
+          fi
+          export CARGO_ENCODED_RUSTFLAGS="$flags"
+
+          base_args=(--release --bin "$BIN")
+          if [ -f Cargo.lock ]; then
+            base_args+=(--locked)
+          fi
+          if [ -n "$PKG" ]; then
+            base_args+=(-p "$PKG")
+          fi
+          if [ -n "$FEATURES" ]; then
+            base_args+=(--features "$FEATURES")
+          fi
+
+          mkdir -p dist/amd64
+          cargo zigbuild "${base_args[@]}" --target x86_64-unknown-linux-gnu.2.28
+          cp "target/x86_64-unknown-linux-gnu/release/$BIN" "dist/amd64/$BIN"
+          chmod +x "dist/amd64/$BIN"
+
+          if [ "$ARM64" = true ]; then
+            mkdir -p dist/arm64
+            cargo zigbuild "${base_args[@]}" --target aarch64-unknown-linux-gnu.2.28
+            cp "target/aarch64-unknown-linux-gnu/release/$BIN" "dist/arm64/$BIN"
+            chmod +x "dist/arm64/$BIN"
+          fi
+
+      - name: 보안·역공학 방어 검사(Linux)
+        env:
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+          ARM64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+        run: |
+          set -eu
+          python3 .workflows/scripts/rust_artifact_check.py "dist/amd64/$BIN" --arch x86_64 --format elf
+          if [ "$ARM64" = true ]; then
+            python3 .workflows/scripts/rust_artifact_check.py "dist/arm64/$BIN" --arch aarch64 --format elf
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-Linux
+          path: dist/amd64/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: 아티팩트 올리기(aarch64)
+        if: fromJSON(needs.plan.outputs.config).linux_arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-Linux-arm64
+          path: dist/arm64/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  build-windows:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.channel != '' && needs.plan.outputs.reuse != 'true' && fromJSON(needs.plan.outputs.config).has_windows }}
+    runs-on: ${{ needs.plan.outputs.runner_windows }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 비공개 git 의존 App 시크릿 확인
+        id: dep-app
+        if: ${{ inputs.private_git_deps != '' }}
+        env:
+          HAS_APP: ${{ secrets.dist_app_id != '' && secrets.dist_app_private_key != '' }}
+        run: echo "enabled=$HAS_APP" >> "$GITHUB_OUTPUT"
+
+      - name: 비공개 git 의존 읽기 전용 토큰 발급
+        id: dep-token
+        if: ${{ steps.dep-app.outputs.enabled == 'true' }}
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.private_git_deps }}
+          permission-contents: read
+
+      - name: 비공개 의존 받기
+        env:
+          GIT_CREDENTIALS: ${{ secrets.git_credentials }}
+          APP_DEP_TOKEN: ${{ steps.dep-token.outputs.token }}
+          PRIVATE_GIT_DEPS: ${{ inputs.private_git_deps }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -eu
+          creds="$GIT_CREDENTIALS"
+          if [ -n "$APP_DEP_TOKEN" ] && [ -n "$PRIVATE_GIT_DEPS" ]; then
+            IFS=',' read -ra deps <<< "$PRIVATE_GIT_DEPS"
+            for raw in "${deps[@]}"; do
+              dep="$(printf '%s' "$raw" | tr -d '[:space:]')"
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                */*) entry="$dep=$APP_DEP_TOKEN" ;;
+                *) entry="$REPO_OWNER/$dep=$APP_DEP_TOKEN" ;;
+              esac
+              creds="${creds}"$'\n'"${entry}"
+            done
+          fi
+          GIT_CREDENTIALS="$creds" python3 -I .workflows/scripts/git_mirror.py --dest "$RUNNER_TEMP/git-mirrors"
+
+      - name: Cargo 판 동기화
+        env:
+          CARGO_VERSION: ${{ needs.plan.outputs.cargo_version }}
+        run: python3 .workflows/scripts/rust_version.py sync --manifest Cargo.toml --version "$CARGO_VERSION"
+
+      - name: Rust 툴체인 준비(Windows)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 의존성 받기
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/git-mirrors/gitconfig
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -eu
+          if [ -f Cargo.lock ]; then
+            cargo fetch --locked
+          else
+            cargo fetch
+          fi
+          rm -rf "$RUNNER_TEMP/git-mirrors"
+
+      - name: Windows 바이너리 빌드
+        env:
+          PKG: ${{ fromJSON(needs.plan.outputs.config).package }}
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+          FEATURES: ${{ fromJSON(needs.plan.outputs.config).features }}
+          JOBS: ${{ inputs.cargo_build_jobs }}
+        run: |
+          set -eu
+          if [ -n "$JOBS" ]; then
+            export CARGO_BUILD_JOBS="$JOBS"
+          fi
+          flags="$(python3 -I - <<'PY'
+          import os
+          import sys
+
+          pairs = [
+              (os.environ.get("GITHUB_WORKSPACE", ""), "/src"),
+              (os.environ.get("USERPROFILE", os.environ.get("HOME", "")), "/u"),
+              (os.environ.get("CARGO_HOME", ""), "/cargo"),
+              (os.environ.get("RUSTUP_HOME", ""), "/rustup"),
+              (os.environ.get("RUNNER_TEMP", ""), "/tmp"),
+          ]
+          user_profile = os.environ.get("USERPROFILE", "")
+          if user_profile:
+              if not os.environ.get("CARGO_HOME"):
+                  pairs.append((os.path.join(user_profile, ".cargo"), "/cargo"))
+              if not os.environ.get("RUSTUP_HOME"):
+                  pairs.append((os.path.join(user_profile, ".rustup"), "/rustup"))
+          seen = set()
+          items = []
+          for raw, target in pairs:
+              if not raw:
+                  continue
+              for variant in (raw.replace("/", "\\"), raw.replace("\\", "/")):
+                  key = (variant, target)
+                  if key not in seen:
+                      seen.add(key)
+                      items.append(f"--remap-path-prefix={variant}={target}")
+          sys.stdout.write("\x1f".join(items))
+          PY
+          )"
+          export CARGO_ENCODED_RUSTFLAGS="$flags"
+
+          args=(--release --target x86_64-pc-windows-msvc --bin "$BIN")
+          if [ -f Cargo.lock ]; then
+            args+=(--locked)
+          fi
+          if [ -n "$PKG" ]; then
+            args+=(-p "$PKG")
+          fi
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+
+          mkdir -p dist/windows
+          cargo build "${args[@]}"
+          cp "target/x86_64-pc-windows-msvc/release/$BIN.exe" "dist/windows/$BIN.exe"
+
+      - name: 보안·역공학 방어 검사(Windows)
+        env:
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+        run: python3 .workflows/scripts/rust_artifact_check.py "dist/windows/$BIN.exe" --arch x86_64 --format pe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-Windows
+          path: dist/windows/*.exe
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  # 동일 커밋 개발판 아카이브·이미지 확인 및 추출(재빌드 방지)
+  promote-check:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.reuse == 'true' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image_sources: ${{ steps.check.outputs.image_sources }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - uses: docker/setup-buildx-action@v3
+        if: fromJSON(needs.plan.outputs.config).image != ''
+
+      - uses: docker/login-action@v3
+        if: fromJSON(needs.plan.outputs.config).image != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: 개발판 아카이브·이미지 확인 및 바이너리 추출
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIG: ${{ needs.plan.outputs.config }}
+          SHA: ${{ github.sha }}
+          LABEL: ${{ needs.plan.outputs.dev_label }}
+          DEV_CARGO_VER: ${{ needs.plan.outputs.dev_cargo_version }}
+        run: |
+          python3 .workflows/scripts/rust_reuse_check.py check --sha "$SHA" --label "$LABEL" --version "$DEV_CARGO_VER" \
+            --out bins --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-Linux
+          path: bins/bin-Linux/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: 아티팩트 올리기(aarch64)
+        if: fromJSON(needs.plan.outputs.config).linux_arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-Linux-arm64
+          path: bins/bin-Linux-arm64/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: 아티팩트 올리기(Windows)
+        if: fromJSON(needs.plan.outputs.config).has_windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-Windows
+          path: bins/bin-Windows/*.exe
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  test-linux:
+    needs: [plan, build-linux, promote-check]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build-linux.result == 'success' || needs.promote-check.result == 'success') }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      ALL_BINS_DIR: all-bins
+      BIN_DIR: bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux
+          path: bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: all-bins
+
+      - name: 실행 권한 부여·버전 확인
+        env:
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+        run: |
+          set -eu
+          chmod +x "bin/$BIN"
+          echo "BIN_PATH=$GITHUB_WORKSPACE/bin/$BIN" >> "$GITHUB_ENV"
+          "bin/$BIN" --version
+
+      - name: prepare 훅
+        if: fromJSON(needs.plan.outputs.config).prepare != ''
+        env:
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).prepare }}
+        run: bash -c "$HOOK"
+
+      - name: 기동 시험(smoke)
+        if: fromJSON(needs.plan.outputs.config).smoke != ''
+        env:
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).smoke }}
+        run: bash -c "$HOOK"
+
+      - name: install_check 훅
+        if: fromJSON(needs.plan.outputs.config).install_check != '' && needs.plan.outputs.reuse != 'true'
+        env:
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).install_check }}
+        run: bash -c "$HOOK"
+
+  test-arm64:
+    needs: [plan, build-linux, promote-check]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.config).linux_arm64 && (needs.build-linux.result == 'success' || needs.promote-check.result == 'success') }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux-arm64
+          path: bin
+
+      - name: binfmt 확인(linux/arm64)
+        run: |
+          set -u
+          rc=0
+          out=$(docker run --rm --platform linux/arm64 --entrypoint uname debian:bookworm-slim -m 2>&1) || rc=$?
+          if [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n1)" = aarch64 ]; then
+            echo "linux/arm64 컨테이너 실행 확인(uname -m=aarch64)"
+            exit 0
+          fi
+          echo "::error title=binfmt::linux/arm64 컨테이너를 실행하지 못함(종료 코드 $rc): $out"
+          exit 1
+
+      - name: arm64 기동 시험(smoke)
+        env:
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+          SMOKE: ${{ fromJSON(needs.plan.outputs.config).smoke }}
+        run: |
+          set -eu
+          chmod +x "bin/$BIN"
+          docker run --rm --platform linux/arm64 -v "$PWD:/work" -w /work \
+            -e BIN -e SMOKE -e RELEASE_TAG \
+            -e BIN_DIR=/work/bin -e BIN_PATH="/work/bin/$BIN" \
+            --entrypoint bash debian:bookworm-slim -c '
+              set -eu
+              "/work/bin/$BIN" --version
+              if [ -n "$SMOKE" ]; then
+                bash -c "$SMOKE"
+              fi
+            '
+
+  test-windows:
+    needs: [plan, build-windows, promote-check]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.config).has_windows && (needs.build-windows.result == 'success' || needs.promote-check.result == 'success') }}
+    runs-on: ${{ needs.plan.outputs.runner_windows }}
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      ALL_BINS_DIR: all-bins
+      BIN_DIR: bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-Windows
+          path: bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: all-bins
+
+      - name: 버전 확인
+        env:
+          BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+        run: |
+          set -eu
+          echo "BIN_PATH=$PWD/bin/$BIN.exe" >> "$GITHUB_ENV"
+          "./bin/$BIN.exe" --version
+
+      - name: 기동 시험(smoke)
+        if: fromJSON(needs.plan.outputs.config).smoke != ''
+        env:
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).smoke }}
+        run: bash -c "$HOOK"
+
+  image-check:
+    name: image-check (${{ matrix.platform }})
+    needs: [plan, build-linux]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.plan.outputs.image_platforms_json) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - id: arch
+        env:
+          PLAT: ${{ matrix.platform }}
+        run: |
+          if [ "$PLAT" = "linux/arm64" ]; then
+            echo "name=arm64" >> "$GITHUB_OUTPUT"
+            echo "artifact=bin-Linux-arm64" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=amd64" >> "$GITHUB_OUTPUT"
+            echo "artifact=bin-Linux" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: binfmt 확인(linux/arm64)
+        if: matrix.platform == 'linux/arm64'
+        run: |
+          set -u
+          info=$(docker buildx inspect --bootstrap 2>&1) || { echo "::error title=binfmt::buildx 시작 실패: $info"; exit 1; }
+          grep -q 'linux/arm64' < <(grep -E '^Platforms:' <<< "$info") || { echo "::error title=binfmt::linux/arm64 미지원"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.arch.outputs.artifact }}
+          path: ${{ runner.temp }}/docker-bins/${{ steps.arch.outputs.name }}
+
+      - name: 바이너리 실행 권한 부여
+        env:
+          ARCH: ${{ steps.arch.outputs.name }}
+        run: chmod +x "$RUNNER_TEMP/docker-bins/$ARCH/"*
+
+      - id: cache
+        env:
+          HOST: ${{ vars.BUILD_CACHE }}
+          REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          ARCH: ${{ steps.arch.outputs.name }}
+        run: |
+          set -eu
+          if [ -n "$HOST" ] && curl -fsS --max-time 5 "http://$HOST/v2/" >/dev/null; then
+            ref=$(printf '%s/%s/%s:cache-%s' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
+            [ "$ARCH" = arm64 ] && ref="$ref-arm64"
+            echo "from=type=registry,ref=$ref,registry.insecure=true" >> "$GITHUB_OUTPUT"
+            echo "to=type=registry,ref=$ref,mode=max,registry.insecure=true,ignore-error=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ARCH" = arm64 ]; then
+            echo "from=type=gha,scope=arm64" >> "$GITHUB_OUTPUT"
+            echo "to=type=gha,scope=arm64,mode=max" >> "$GITHUB_OUTPUT"
+          else
+            echo "from=type=gha" >> "$GITHUB_OUTPUT"
+            echo "to=type=gha,mode=max" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: checktags
+        env:
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          ARCH: ${{ steps.arch.outputs.name }}
+        run: |
+          t=$([ "$CHANNEL" = dev ] && echo "$IMAGE:$LABEL-$ARCH" || echo "$IMAGE:v$VERSION-$ARCH")
+          echo "tag=$t" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          provenance: false
+          build-contexts: bins=${{ runner.temp }}/docker-bins
+          build-args: |
+            VERSION=${{ needs.plan.outputs.cargo_version }}
+            BINARY=${{ fromJSON(needs.plan.outputs.config).binary }}
+          tags: ${{ steps.checktags.outputs.tag }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+
+      - name: 비 root 실행 확인(UID 10001)
+        env:
+          PLAT: ${{ matrix.platform }}
+          TAG: ${{ steps.checktags.outputs.tag }}
+        run: |
+          uid=$(docker run --rm --platform "$PLAT" --entrypoint id "$TAG" -u)
+          echo "실행 UID($PLAT)=$uid"
+          if [ "$uid" != "10001" ]; then
+            echo "::error title=image-uid::실행 UID($PLAT)=$uid (기대 10001)" >&2
+            exit 1
+          fi
+
+      - name: 이미지 검증(image_check)
+        if: fromJSON(needs.plan.outputs.config).image_check != ''
+        env:
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+          IMAGE_TAG: ${{ steps.checktags.outputs.tag }}
+          IMAGE_TAGS: ${{ steps.checktags.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.cargo_version }}
+          CMD: ${{ fromJSON(needs.plan.outputs.config).image_check }}
+        run: bash -c "$CMD \"\$IMAGE_TAG\" \"\$VERSION\""
+
+  promote-image:
+    needs: [plan, promote-check]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.promote-check.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      digests: ${{ steps.verify.outputs.digests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: 개발판 이미지 재검증(UID 10001·image_check)
+        id: verify
+        env:
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          SOURCES: ${{ needs.promote-check.outputs.image_sources }}
+          VERSION: ${{ needs.plan.outputs.dev_cargo_version }}
+          CMD: ${{ fromJSON(needs.plan.outputs.config).image_check }}
+        run: |
+          set -eu
+          items=$(python3 -I -c 'import json, os; print("\n".join(f"{p} {d}" for p, d in json.loads(os.environ["SOURCES"]).items()))')
+          digests=()
+          while read -r plat digest; do
+            [ -n "$plat" ] || continue
+            ref="$IMAGE@$digest"
+            docker pull --platform "$plat" "$ref"
+            uid=$(docker run --rm --platform "$plat" --entrypoint id "$ref" -u)
+            echo "실행 UID($plat)=$uid"
+            if [ "$uid" != "10001" ]; then
+              echo "::error title=image-uid::실행 UID($plat)=$uid (기대 10001)" >&2
+              exit 1
+            fi
+            if [ -n "$CMD" ]; then
+              IMAGE_PLATFORM="$plat" IMAGE_TAG="$ref" IMAGE_TAGS="$ref" VERSION="$VERSION" bash -c "$CMD \"\$IMAGE_TAG\" \"\$VERSION\""
+            fi
+            digests+=("$ref")
+          done <<< "$items"
+          echo "digests=${digests[*]}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [plan, test-linux, test-arm64, test-windows, image-check, promote-image]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+      needs.test-linux.result == 'success' &&
+      (needs.test-windows.result == 'success' || (needs.test-windows.result == 'skipped' && !fromJSON(needs.plan.outputs.config).has_windows)) &&
+      (needs.test-arm64.result == 'success' || (needs.test-arm64.result == 'skipped' && !fromJSON(needs.plan.outputs.config).linux_arm64)) &&
+      (needs.image-check.result == 'success' || needs.promote-image.result == 'success' || (needs.image-check.result == 'skipped' && needs.promote-image.result == 'skipped' && fromJSON(needs.plan.outputs.config).image == '')) }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      SHA: ${{ github.sha }}
+      BIN: ${{ fromJSON(needs.plan.outputs.config).binary }}
+      ARM64: ${{ fromJSON(needs.plan.outputs.config).linux_arm64 }}
+      HAS_WINDOWS: ${{ fromJSON(needs.plan.outputs.config).has_windows }}
+      NOTES: ${{ needs.plan.outputs.channel == 'dev' && fromJSON(needs.plan.outputs.config).notes_dev || fromJSON(needs.plan.outputs.config).notes_release }}
+      BINS_DIR: bins
+      ASSET_DIR: assets
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux
+          path: bins/linux-x86_64
+
+      - name: 아티팩트 받기(aarch64)
+        if: fromJSON(needs.plan.outputs.config).linux_arm64
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux-arm64
+          path: bins/linux-arm64
+
+      - name: 아티팩트 받기(Windows)
+        if: fromJSON(needs.plan.outputs.config).has_windows
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-Windows
+          path: bins/windows-x86_64
+
+      - name: 플랫폼 아카이브 생성
+        run: |
+          set -eu
+          mkdir -p "$ASSET_DIR" out
+          chmod +x "bins/linux-x86_64/$BIN"
+          tar -C bins/linux-x86_64 -czf "out/${BIN}-${TAG}-linux-x86_64.tar.gz" "$BIN"
+          if [ "$ARM64" = true ]; then
+            chmod +x "bins/linux-arm64/$BIN"
+            tar -C bins/linux-arm64 -czf "out/${BIN}-${TAG}-linux-arm64.tar.gz" "$BIN"
+          fi
+          if [ "$HAS_WINDOWS" = true ]; then
+            python3 -I - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          binary = os.environ["BIN"]
+          tag = os.environ["TAG"]
+          src = Path("bins/windows-x86_64") / f"{binary}.exe"
+          dst = Path("out") / f"{binary}-{tag}-windows-x86_64.zip"
+          with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(src, arcname=f"{binary}.exe")
+          PY
+          fi
+
+      - name: 첨부 파일 준비(assets 훅)
+        if: fromJSON(needs.plan.outputs.config).assets != ''
+        env:
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).assets }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: bash -c "$HOOK"
+
+      - name: Release 첨부·SHA256SUMS 생성
+        env:
+          CREATE_TAG: ${{ needs.plan.outputs.create_tag }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          files=(out/*)
+          for f in "$ASSET_DIR"/*; do
+            if [ -f "$f" ]; then files+=("$f"); fi
+          done
+          [ "${#files[@]}" -gt 0 ] || { echo "업로드할 산출물 없음" >&2; exit 1; }
+
+          if [ ! -f "$ASSET_DIR/SHA256SUMS" ]; then
+            sum_dir=$(mktemp -d)
+            for f in "${files[@]}"; do ln -sf "$(readlink -f "$f")" "$sum_dir/$(basename "$f")"; done
+            out_sums="$(readlink -f "$ASSET_DIR")/SHA256SUMS"
+            (cd "$sum_dir" && sha256sum ./* | sed 's|  \./|  |' > "$out_sums")
+            rm -rf "$sum_dir"
+            files+=("$ASSET_DIR/SHA256SUMS")
+          fi
+          printf '%s\n' "${files[@]}"
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            guard=(python3 .workflows/scripts/workflows_guard.py run --channel "$CHANNEL" --tag "$TAG" --sha "$SHA" --)
+            if [ "$CHANNEL" = dev ]; then
+              "${guard[@]}" gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --title "$TAG" --notes "$NOTES"
+            else
+              released=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+              highest=$(printf '%s\n' "$released" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+              latest=false
+              if [ "$highest" = "$TAG" ]; then latest=true; fi
+              if [ "$CREATE_TAG" = true ]; then "${guard[@]}" bash .workflows/scripts/create_tag.sh "$TAG" "$SHA"; fi
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" --title "$TAG" --notes "$NOTES"
+            fi
+          fi
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: 오래된 개발판 정리(이미지 없음)
+        if: needs.plan.outputs.mode == 'dev' && fromJSON(needs.plan.outputs.config).image == ''
+        env:
+          KEEP: ${{ fromJSON(needs.plan.outputs.config).keep_dev }}
+        run: |
+          set -eu
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {tag_name, prerelease}' | jq -s '.' > releases.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq '.[].ref | sub("^refs/tags/"; "")' | jq -R -s 'split("\n") | map(select(length > 0))' > tags.json
+          jq -n --slurpfile r releases.json --slurpfile t tags.json '{releases: $r[0], tags: $t[0], versions: []}' \
+            | python3 .workflows/scripts/prune_plan.py --keep "$KEEP" > plan.json
+          jq -r '.delete_releases[]' plan.json | while read -r t; do gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes; done
+          jq -r '.delete_tags[]' plan.json | while read -r t; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$t"; done
+
+  image-push:
+    needs: [plan, publish, promote-image]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && fromJSON(needs.plan.outputs.config).image != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.reuse != 'true'
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.reuse == 'true' || needs.plan.outputs.mode == 'dev'
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: 바이너리 받기(amd64)
+        if: needs.plan.outputs.reuse != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux
+          path: ${{ runner.temp }}/docker-bins/amd64
+
+      - name: 바이너리 받기(arm64)
+        if: needs.plan.outputs.reuse != 'true' && fromJSON(needs.plan.outputs.config).linux_arm64
+        uses: actions/download-artifact@v4
+        with:
+          name: bin-Linux-arm64
+          path: ${{ runner.temp }}/docker-bins/arm64
+
+      - name: 바이너리 실행 권한 부여
+        if: needs.plan.outputs.reuse != 'true'
+        run: |
+          set -eu
+          chmod +x "$RUNNER_TEMP/docker-bins/amd64/"*
+          if [ -d "$RUNNER_TEMP/docker-bins/arm64" ]; then
+            chmod +x "$RUNNER_TEMP/docker-bins/arm64/"*
+          fi
+
+      - name: 캐시·태그 계산
+        id: prep
+        if: needs.plan.outputs.reuse != 'true'
+        env:
+          HOST: ${{ vars.BUILD_CACHE }}
+          REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          LABEL: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ -n "$HOST" ] && curl -fsS --max-time 5 "http://$HOST/v2/" >/dev/null; then
+            ref=$(printf '%s/%s/%s:cache-%s' "$HOST" "$REPO" "${IMAGE##*/}" "$CHANNEL" | tr '[:upper:]' '[:lower:]')
+            echo "from_amd64=type=registry,ref=$ref,registry.insecure=true" >> "$GITHUB_OUTPUT"
+            echo "from_arm64=type=registry,ref=$ref-arm64,registry.insecure=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "from_amd64=type=gha" >> "$GITHUB_OUTPUT"
+            echo "from_arm64=type=gha,scope=arm64" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo 'tags<<EOF'
+            if [ "$CHANNEL" = dev ]; then
+              echo "$IMAGE:$LABEL"
+              echo "$IMAGE:edge"
+            else
+              echo "$IMAGE:v$VERSION"
+              echo "$IMAGE:sha-${SHA:0:7}"
+            fi
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 이미지 push(전체 빌드)
+        if: needs.plan.outputs.reuse != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: ${{ fromJSON(needs.plan.outputs.config).image_platforms }}
+          load: false
+          push: true
+          provenance: false
+          build-contexts: bins=${{ runner.temp }}/docker-bins
+          build-args: |
+            VERSION=${{ needs.plan.outputs.cargo_version }}
+            BINARY=${{ fromJSON(needs.plan.outputs.config).binary }}
+          tags: ${{ steps.prep.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.cargo_version }}
+          cache-from: |
+            ${{ steps.prep.outputs.from_amd64 }}
+            ${{ steps.prep.outputs.from_arm64 }}
+
+      - name: 이미지 매니페스트 승격(재빌드 없음)
+        if: needs.plan.outputs.reuse == 'true'
+        env:
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+          DIGESTS: ${{ needs.promote-image.outputs.digests }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          read -ra sources <<< "$DIGESTS"
+          [ "${#sources[@]}" -gt 0 ] || { echo "승격할 이미지 digest 없음" >&2; exit 1; }
+          docker buildx imagetools create -t "$IMAGE:$TAG" -t "$IMAGE:sha-${SHA:0:7}" "${sources[@]}"
+
+      - name: gh 준비(없으면 설치)
+        if: needs.plan.outputs.mode == 'dev'
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - name: 오래된 개발판 정리(Release·태그·이미지)
+        if: needs.plan.outputs.mode == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ fromJSON(needs.plan.outputs.config).keep_dev }}
+          IMAGE: ${{ fromJSON(needs.plan.outputs.config).image }}
+        run: |
+          set -eu
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | {tag_name, prerelease}' | jq -s '.' > releases.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" --jq '.[].ref | sub("^refs/tags/"; "")' | jq -R -s 'split("\n") | map(select(length > 0))' > tags.json
+          rest="${IMAGE#*/}"
+          owner="${rest%%/*}"
+          name="${rest#*/}"
+          encoded="${name//\//%2F}"
+          gh api --paginate "orgs/$owner/packages/container/$encoded/versions?per_page=100" \
+            --jq '.[] | {id, tags: (.metadata.container.tags // [])}' | jq -s '.' > versions.json
+          jq -n --slurpfile r releases.json --slurpfile t tags.json --slurpfile v versions.json \
+            '{releases: $r[0], tags: $t[0], versions: $v[0]}' \
+            | python3 .workflows/scripts/prune_plan.py --keep "$KEEP" > plan.json
+          jq -r '.delete_releases[]' plan.json | while read -r t; do gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes; done
+          jq -r '.delete_tags[]' plan.json | while read -r t; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$t"; done
+          jq -r '.delete_versions[] | "\(.id) \(.tags | join(","))"' plan.json | while read -r id tags; do
+            echo "이미지 판 삭제: $id ($tags)"
+            gh api -X DELETE "orgs/$owner/packages/container/$encoded/versions/$id"
+          done
+
+  dist-publish:
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.publish.result == 'success' && needs.plan.outputs.channel == 'release' && fromJSON(needs.plan.outputs.config).public_repo != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      staging_sha: ${{ fromJSON(needs.plan.outputs.config).public_main_files != '' && steps.publish.outputs.staging_sha || '' }}
+    env:
+      DIST_REPO: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - name: 배포 저장소 이름 나누기
+        id: dist-names
+        run: |
+          { echo "owner=${DIST_REPO%%/*}"; echo "name=${DIST_REPO#*/}"; } >> "$GITHUB_OUTPUT"
+
+      - name: 배포 저장소 설치 토큰 발급
+        id: dist-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ steps.dist-names.outputs.owner }}
+          repositories: ${{ steps.dist-names.outputs.name }}
+          permission-contents: write
+
+      - name: 배포 저장소로 복사
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIST_GH_TOKEN: ${{ steps.dist-token.outputs.token }}
+          DIST_EXPECT: ${{ fromJSON(needs.plan.outputs.config).public_expect }}
+          DIST_SMOKE: ${{ fromJSON(needs.plan.outputs.config).public_check }}
+          DIST_BRANCH_FILES: ${{ fromJSON(needs.plan.outputs.config).public_main_files }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euf
+          printf '%s\n' "$DIST_EXPECT" > "$RUNNER_TEMP/dist-expect.txt"
+          latest=auto
+          if [ -n "$DIST_SMOKE" ]; then latest=false; fi
+          branch_args=()
+          for item in $DIST_BRANCH_FILES; do branch_args+=(--branch-files "$item"); done
+          rc=0
+          out=$(python3 .workflows/scripts/publish_dist.py publish --source "$GITHUB_REPOSITORY" --dist "$DIST_REPO" \
+            --tag "$TAG" --expect "$RUNNER_TEMP/dist-expect.txt" --latest "$latest" --work "$RUNNER_TEMP/dist-work" \
+            "${branch_args[@]}") || rc=$?
+          printf '%s\n' "$out"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          sha=$(printf '%s' "$out" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("staging_sha", ""))')
+          if [ -n "$sha" ] && ! grep -Eq '^[0-9a-f]{40}$' <<< "$sha"; then echo "staging_sha 형식 오류: $sha" >&2; exit 1; fi
+          echo "staging_sha=$sha" >> "$GITHUB_OUTPUT"
+
+  dist-smoke:
+    name: dist-smoke (${{ matrix.os }})
+    needs: [plan, dist-publish]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.dist-publish.result == 'success' && needs.plan.outputs.channel == 'release' && fromJSON(needs.plan.outputs.config).public_repo != '' && fromJSON(needs.plan.outputs.config).public_check != '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ${{ needs.plan.outputs.runner_linux }}
+          - os: windows
+            runner: ${{ needs.plan.outputs.runner_windows }}
+    steps:
+      - name: 시험 명령
+        shell: bash
+        env:
+          DIST_TAG_URL: https://github.com/${{ fromJSON(needs.plan.outputs.config).public_repo }}/releases/download/${{ needs.plan.outputs.tag }}
+          DIST_STAGING_URL: ${{ needs.dist-publish.outputs.staging_sha != '' && format('https://github.com/{0}/raw/{1}', fromJSON(needs.plan.outputs.config).public_repo, needs.dist-publish.outputs.staging_sha) || '' }}
+          HOOK: ${{ fromJSON(needs.plan.outputs.config).public_check }}
+        run: bash -c "$HOOK"
+
+  dist-latest:
+    needs: [plan, dist-publish, dist-smoke]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.dist-publish.result == 'success' && needs.dist-smoke.result == 'success' && needs.plan.outputs.channel == 'release' && fromJSON(needs.plan.outputs.config).public_repo != '' && fromJSON(needs.plan.outputs.config).public_check != '' }}
+    runs-on: ${{ needs.plan.outputs.runner_linux }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      DIST_REPO: ${{ fromJSON(needs.plan.outputs.config).public_repo }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: E4-Actions/workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: .workflows
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: gh 준비(없으면 설치)
+        run: bash .workflows/scripts/setup-gh.sh
+
+      - name: 배포 저장소 이름 나누기
+        id: dist-names
+        run: |
+          { echo "owner=${DIST_REPO%%/*}"; echo "name=${DIST_REPO#*/}"; } >> "$GITHUB_OUTPUT"
+
+      - name: 배포 저장소 설치 토큰 발급
+        id: dist-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.dist_app_id }}
+          private-key: ${{ secrets.dist_app_private_key }}
+          owner: ${{ steps.dist-names.outputs.owner }}
+          repositories: ${{ steps.dist-names.outputs.name }}
+          permission-contents: write
+
+      - name: latest 표시
+        env:
+          DIST_GH_TOKEN: ${{ steps.dist-token.outputs.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          STAGING_SHA: ${{ needs.dist-publish.outputs.staging_sha }}
+        run: python3 .workflows/scripts/publish_dist.py mark-latest --dist "$DIST_REPO" --tag "$TAG" --promote "$STAGING_SHA"
