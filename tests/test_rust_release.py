@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import workflow_graph as graph
@@ -145,6 +148,25 @@ def test_remap_path_prefix_prefers_workspace_over_home():
     assert linux_job.index("${HOME}=/h") < linux_job.index("${GITHUB_WORKSPACE}=/src")
     win_job = graph.code(JOBS["build-windows"])
     assert win_job.index('"USERPROFILE"') < win_job.index('"GITHUB_WORKSPACE"')
+
+
+def test_build_windows_encoded_rustflags_disables_msvc_debug_directory():
+    win_job = graph.code(JOBS["build-windows"])
+    match = re.search(r"python3 -I - <<'PY'\n(.*?)\n[ \t]*PY", win_job, flags=re.DOTALL)
+    assert match is not None
+    script = textwrap.dedent(match.group(1))
+    env = {
+        "USERPROFILE": r"C:\Users\runner",
+        "CARGO_HOME": r"C:\Users\runner\.cargo",
+        "RUSTUP_HOME": r"C:\Users\runner\.rustup",
+        "RUNNER_TEMP": r"D:\a\_temp",
+        "GITHUB_WORKSPACE": r"D:\a\repo\repo",
+    }
+    proc = subprocess.run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True, check=True)
+    tokens = proc.stdout.split("\x1f")
+    assert any(t.startswith("--remap-path-prefix=") for t in tokens)
+    idx = tokens.index("-C")
+    assert tokens[idx + 1] == "link-arg=/DEBUG:NONE"
 
 
 def test_dist_smoke_respects_has_windows():
