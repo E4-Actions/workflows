@@ -538,6 +538,7 @@ jobs:
                   if key not in seen:
                       seen.add(key)
                       items.append(f"--remap-path-prefix={variant}={target}")
+          items.extend(["-C", "link-arg=/DEBUG:NONE"])
           sys.stdout.write("\x1f".join(items))
           PY
           )"
